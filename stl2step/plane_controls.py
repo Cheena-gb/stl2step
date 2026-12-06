@@ -90,17 +90,22 @@ def base_dialog(parent, project):
 
 
 def choose_cylinders(parent, candidates, preview):
-    """Return only the candidates explicitly selected for the entity list."""
+    def label(c):
+        direction = "内向き" if c.inward else "外向き"
+        return (f"面片 {c.patches[0]+1} 他 | {direction} | R {c.radius:.5g} mm | "
+                f"高さ {c.height:.5g} mm | 範囲 {c.coverage:.1f}° | 最大誤差 {c.radial_max:.3g} mm")
+    return choose_surfaces(parent, candidates, preview, "確定する円筒候補", label)
+
+
+def choose_surfaces(parent, candidates, preview, title, label):
     from PySide6.QtCore import Qt
     dialog = qt.QDialog(parent)
-    dialog.setWindowTitle("確定する円筒候補")
+    dialog.setWindowTitle(title)
     layout = qt.QVBoxLayout(dialog)
-    layout.addWidget(qt.QLabel("法線の向き・半径・誤差を確認し、採用する候補にチェックしてください。"))
+    layout.addWidget(qt.QLabel("面片と測定値を確認し、採用する候補にチェックしてください。"))
     listing = qt.QListWidget()
     for c in candidates:
-        direction = "内向き" if c.inward else "外向き"
-        text = (f"面片 {c.patches[0]+1} 他 | {direction} | R {c.radius:.5g} mm | "
-                f"高さ {c.height:.5g} mm | 範囲 {c.coverage:.1f}° | 最大誤差 {c.radial_max:.3g} mm")
+        text = label(c)
         item = qt.QListWidgetItem(text)
         item.setCheckState(Qt.CheckState.Unchecked)
         listing.addItem(item)
@@ -117,3 +122,32 @@ def choose_cylinders(parent, candidates, preview):
         return [c for i, c in enumerate(candidates)
                 if listing.item(i).checkState() == Qt.CheckState.Checked]
     return []
+
+def cone_settings_dialog(parent, settings):
+    from .cones import ConeSettings
+    dialog = qt.QDialog(parent)
+    dialog.setWindowTitle("円錐判定の条件")
+    form = qt.QFormLayout(dialog)
+    fields = []
+    for label, lo, hi, value in [
+        ("最小半頂角 (°)", 0.01, 89.99, settings.min_angle),
+        ("最小三角形数", 4, 1000000, settings.min_faces),
+        ("半径の許容誤差 (mm)", .000001, 100., settings.tolerance),
+        ("法線判定の弦誤差倍率", .000001, 100., settings.chord_factor),
+    ]:
+        if isinstance(lo, int):
+            field = qt.QSpinBox()
+        else:
+            field = qt.QDoubleSpinBox()
+            field.setDecimals(6)
+        field.setRange(lo, hi)
+        field.setValue(value)
+        form.addRow(label, field)
+        fields.append(field)
+    buttons = qt.QDialogButtonBox(qt.QDialogButtonBox.StandardButton.Ok |
+                                  qt.QDialogButtonBox.StandardButton.Cancel)
+    form.addRow(buttons)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    if dialog.exec():
+        return ConeSettings(*(field.value() for field in fields))

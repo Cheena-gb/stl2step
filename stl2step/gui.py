@@ -7,9 +7,11 @@ import pyvista as pv
 from PySide6 import QtCore, QtWidgets as qt
 from pyvistaqt import QtInteractor
 
+from .cones import detect_cones, fit_cone
 from .cylinders import detect_cylinders, fit_cylinder
 from .faceted import build_solid, export_faceted
-from .plane_controls import base_dialog, choose_cylinders, settings_dialog
+from .plane_controls import (base_dialog, choose_cylinders, choose_surfaces,
+                             cone_settings_dialog, settings_dialog)
 from .project import FILTERS, Project
 from .step import write_step
 
@@ -60,6 +62,8 @@ class Window(qt.QMainWindow):
         self.save_action.setShortcut("Ctrl+S")
         self.save_as_action = file_menu.addAction("名前を付けて保存…", lambda: self.save_project(True))
         edit_menu = self.menuBar().addMenu("編集")
+        self.cone_opts = edit_menu.addAction("円錐判定の条件…", self.configure_cones)
+        self.cone_opts.setEnabled(False)
         self.limit_action = edit_menu.addAction("Undo履歴の上限…", self.set_history_limit)
         self.limit_action.setEnabled(False)
         self.undo_action = edit_menu.addAction("元に戻す", lambda: self.step_history(-1))
@@ -96,13 +100,14 @@ class Window(qt.QMainWindow):
             ("表示中の面を自動判定", self.detect_planes), ("選択面を確定", self.confirm_plane),
             ("許容値・基礎平面…", self.configure_planes), ("選択から許容値を取得", self.use_tolerance),
             ("選択から円筒を測定", self.fit_selection), ("円筒候補を探す…", self.find_cylinders),
+            ("選択から円錐を測定", self.fit_selected_cone), ("円錐候補を探す…", self.find_cones),
         ]):
             button = qt.QPushButton(text)
             button.clicked.connect(handler)
             commands.addWidget(button, 1 + k // 2, k % 2)
         self.fit_info = qt.QLabel()
         self.fit_info.setWordWrap(True)
-        commands.addWidget(self.fit_info, 4, 0, 1, 2)
+        commands.addWidget(self.fit_info, 5, 0, 1, 2)
         layout.addWidget(self.plane_tools)
         self.plane_tools.setEnabled(False)
         lists = qt.QHBoxLayout()
@@ -144,6 +149,7 @@ class Window(qt.QMainWindow):
             self.dirty = True
         used = {i for group in self.project.graph.get("groups") for i in group}
         used.update(p for g in self.project.graph.get("cylinder_groups") for p in g)
+        used.update(p for group, _ in self.project.graph.get("cone_regions") for p in group)
         self.patch_rows = {}
         for i in self.surface.visible(mode, self.threshold.value()):
             if i not in used:
@@ -184,6 +190,7 @@ class Window(qt.QMainWindow):
         self.save_action.setEnabled(True)
         self.save_as_action.setEnabled(True)
         self.limit_action.setEnabled(True)
+        self.cone_opts.setEnabled(True)
         method, value = project.view_filter
         with QtCore.QSignalBlocker(self.method), QtCore.QSignalBlocker(self.threshold):
             self.method.setCurrentIndex(FILTERS.index(method))
@@ -288,7 +295,8 @@ class Window(qt.QMainWindow):
             c_index = item.data(QtCore.Qt.ItemDataRole.UserRole + 1)
             self.reference_action.setEnabled(c_index is None)
             if c_index is not None:
-                self.preview_cylinder(self.project.graph.get("cylinders")[c_index])
+                kind = item.data(QtCore.Qt.ItemDataRole.UserRole + 2) or "cylinders"
+                self.preview_axis(self.project.graph.get(kind)[c_index])
 
     def set_reference(self):
         ids = self.selected_ids()
@@ -321,18 +329,53 @@ class Window(qt.QMainWindow):
             self.statusBar().showMessage("未確定の面片に条件を満たす円筒候補はありません。")
 
     def accept_cylinder_candidates(self, candidates):
-        chosen = choose_cylinders(self, candidates, self.preview_cylinder)
+        chosen = choose_cylinders(self, candidates, self.preview_axis)
         self.highlight()
         if chosen:
             self.project.accept_cylinders(chosen)
             self.edited()
 
-    def preview_cylinder(self, cylinder):
+    def preview_axis(self, cylinder):
         self.show_cells(cylinder.patches)
         half_axis = cylinder.axis * cylinder.height / 2
         line = pv.Line(cylinder.centre - half_axis, cylinder.centre + half_axis)
         self.view.add_mesh(line, name="cylinder-axis", color="deepskyblue", line_width=4,
                            pickable=False, reset_camera=False)
+
+    def configure_cones(self):
+        settings = cone_settings_dialog(self, self.project.graph.get("cone_settings"))
+        if settings is not None:
+            self.project.configure_cones(settings)
+            self.edited()
+
+    def fit_selected_cone(self):
+        try:
+            candidate = fit_cone(self.project.graph.get("plane_index"), self.selected_ids(),
+                                 self.project.graph.get("cone_settings"))
+        except ValueError as exc:
+            self.statusBar().showMessage(str(exc))
+            return
+        self.review_cones([candidate])
+
+    def find_cones(self):
+        available = [i for i in range(len(self.surface.areas)) if i not in self.entity_rows]
+        candidates = detect_cones(self.project.graph.get("plane_index"), available,
+                                  self.project.graph.get("cone_settings"), self.project.graph.get("axes"))
+        if candidates:
+            self.review_cones(candidates)
+        else:
+            self.statusBar().showMessage("条件を満たす円錐候補はありません。側面を選んで手動測定もできます。")
+
+    def review_cones(self, candidates):
+        def label(c):
+            return (f"{c.kind} | 全角 {2*c.half_angle:.3f}° | R {c.small_radius:.4g} → "
+                    f"{c.large_radius:.4g} mm | 高さ {c.height:.4g} mm | "
+                    f"テーパー最大誤差 {c.radial_max:.3g} mm")
+        chosen = choose_surfaces(self, candidates, self.preview_axis, "確定する円錐候補", label)
+        self.highlight()
+        if chosen:
+            self.project.accept_cones(chosen)
+            self.edited()
 
     def configure_planes(self):
         values = settings_dialog(self, self.project.graph.get("settings"))
@@ -441,6 +484,20 @@ class Window(qt.QMainWindow):
                             f"高さ {c.height:.6g} mm、半径RMS {c.radial_rms:.6g} mm")
             item.setData(QtCore.Qt.ItemDataRole.UserRole, list(c.patches))
             item.setData(QtCore.Qt.ItemDataRole.UserRole + 1, c_index)
+            for patch in c.patches:
+                self.entity_rows[patch] = self.entities.count()
+            self.entities.addItem(item)
+        for i, c in enumerate(self.project.graph.get("cones")):
+            name = (f"円錐 全角 {2*c.half_angle:.4g}°" if c.kind == "円錐"
+                    else f"円筒近似 R {c.mean_radius:.5g} mm")
+            item = qt.QListWidgetItem(name)
+            vertex = "" if c.apex is None else f"、頂点 {c.apex.round(5)} mm"
+            item.setToolTip(f"半頂角 {c.half_angle:.4g}°、軸 {c.axis.round(6)}{vertex}、"
+                            f"小端R {c.small_radius:.5g}、大端R {c.large_radius:.5g}、"
+                            f"高さ {c.height:.5g} mm、テーパー半径RMS {c.radial_rms:.3g} mm")
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, list(c.patches))
+            item.setData(QtCore.Qt.ItemDataRole.UserRole + 1, i)
+            item.setData(QtCore.Qt.ItemDataRole.UserRole + 2, "cones")
             for patch in c.patches:
                 self.entity_rows[patch] = self.entities.count()
             self.entities.addItem(item)
