@@ -1,6 +1,7 @@
 """Import STL coordinates in millimetres and group connected planar triangles."""
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 import trimesh
@@ -26,7 +27,7 @@ class Surface:
         return range(min(len(self.areas), count))
 
 
-def read_surface(path: Path, unit: str) -> Surface:
+def read_surface(path: Path | BinaryIO, unit: str) -> Surface:
     scale = {"mm": 1.0, "inch": 25.4}[unit]
     raw = trimesh.load_mesh(path, file_type="stl", process=False)
     if not len(raw.faces) or not np.isfinite(raw.vertices).all():

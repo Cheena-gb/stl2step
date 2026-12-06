@@ -10,7 +10,7 @@ def reconstruct_box(surface: Surface, reference: int):
     mesh = surface.mesh
     if len(surface.areas) != 6 or not mesh.is_watertight or not mesh.is_winding_consistent:
         raise ValueError("直方体の変換には、6つの面片からなる閉じたSTLが必要です。")
-    if not 0 <= reference < len(surface.areas):
+    if reference is None or not 0 <= reference < len(surface.areas):
         raise ValueError("基準面を選択してください。")
     normals = np.array([
         np.average(mesh.face_normals[surface.patch_ids == i], axis=0,
