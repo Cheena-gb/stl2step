@@ -7,8 +7,9 @@ import pyvista as pv
 from PySide6 import QtCore, QtWidgets as qt
 from pyvistaqt import QtInteractor
 
+from .cylinders import detect_cylinders, fit_cylinder
 from .faceted import build_solid, export_faceted
-from .plane_controls import base_dialog, settings_dialog
+from .plane_controls import base_dialog, choose_cylinders, settings_dialog
 from .project import FILTERS, Project
 from .step import write_step
 
@@ -94,13 +95,14 @@ class Window(qt.QMainWindow):
         for k, (text, handler) in enumerate([
             ("表示中の面を自動判定", self.detect_planes), ("選択面を確定", self.confirm_plane),
             ("許容値・基礎平面…", self.configure_planes), ("選択から許容値を取得", self.use_tolerance),
+            ("選択から円筒を測定", self.fit_selection), ("円筒候補を探す…", self.find_cylinders),
         ]):
             button = qt.QPushButton(text)
             button.clicked.connect(handler)
             commands.addWidget(button, 1 + k // 2, k % 2)
         self.fit_info = qt.QLabel()
         self.fit_info.setWordWrap(True)
-        commands.addWidget(self.fit_info, 3, 0, 1, 2)
+        commands.addWidget(self.fit_info, 4, 0, 1, 2)
         layout.addWidget(self.plane_tools)
         self.plane_tools.setEnabled(False)
         lists = qt.QHBoxLayout()
@@ -141,6 +143,7 @@ class Window(qt.QMainWindow):
             self.project.view_filter = current
             self.dirty = True
         used = {i for group in self.project.graph.get("groups") for i in group}
+        used.update(p for g in self.project.graph.get("cylinder_groups") for p in g)
         self.patch_rows = {}
         for i in self.surface.visible(mode, self.threshold.value()):
             if i not in used:
@@ -251,6 +254,7 @@ class Window(qt.QMainWindow):
         return sorted(item.data(QtCore.Qt.ItemDataRole.UserRole) for item in self.patches.selectedItems())
 
     def show_cells(self, ids):
+        self.view.remove_actor("cylinder-axis", render=False)
         self.view.remove_actor("selection", render=False)
         if ids:
             cells = np.flatnonzero(np.isin(self.surface.patch_ids, ids))
@@ -281,7 +285,10 @@ class Window(qt.QMainWindow):
         if ids:
             self.patches.clearSelection()
             self.show_cells(ids)
-            self.reference_action.setEnabled(True)
+            c_index = item.data(QtCore.Qt.ItemDataRole.UserRole + 1)
+            self.reference_action.setEnabled(c_index is None)
+            if c_index is not None:
+                self.preview_cylinder(self.project.graph.get("cylinders")[c_index])
 
     def set_reference(self):
         ids = self.selected_ids()
@@ -294,6 +301,38 @@ class Window(qt.QMainWindow):
     def edited(self):
         self.dirty = True
         self.sync_reference()
+
+    def fit_selection(self):
+        try:
+            fitted = fit_cylinder(self.project.graph.get("plane_index"), self.selected_ids())
+        except ValueError as exc:
+            self.statusBar().showMessage(str(exc))
+            return
+        self.accept_cylinder_candidates([fitted])
+
+    def find_cylinders(self):
+        used = set(self.entity_rows)
+        available = [i for i in range(len(self.surface.areas)) if i not in used]
+        found = detect_cylinders(self.project.graph.get("plane_index"), available,
+                                 self.project.graph.get("axes"))
+        if found:
+            self.accept_cylinder_candidates(found)
+        else:
+            self.statusBar().showMessage("未確定の面片に条件を満たす円筒候補はありません。")
+
+    def accept_cylinder_candidates(self, candidates):
+        chosen = choose_cylinders(self, candidates, self.preview_cylinder)
+        self.highlight()
+        if chosen:
+            self.project.accept_cylinders(chosen)
+            self.edited()
+
+    def preview_cylinder(self, cylinder):
+        self.show_cells(cylinder.patches)
+        half_axis = cylinder.axis * cylinder.height / 2
+        line = pv.Line(cylinder.centre - half_axis, cylinder.centre + half_axis)
+        self.view.add_mesh(line, name="cylinder-axis", color="deepskyblue", line_width=4,
+                           pickable=False, reset_camera=False)
 
     def configure_planes(self):
         values = settings_dialog(self, self.project.graph.get("settings"))
@@ -394,6 +433,15 @@ class Window(qt.QMainWindow):
                 local = plane.normal @ axes
                 item.setToolTip("作業座標系の法線：(" + ", ".join(f"{v:.5f}" for v in local) + ")")
             for patch in plane.patches:
+                self.entity_rows[patch] = self.entities.count()
+            self.entities.addItem(item)
+        for c_index, c in enumerate(self.project.graph.get("cylinders")):
+            item = qt.QListWidgetItem(f"円筒 R {c.radius:.6g} mm（{len(c.patches)}片）")
+            item.setToolTip(f"軸 {c.axis.round(6)}、中心 {c.centre.round(5)} mm、"
+                            f"高さ {c.height:.6g} mm、半径RMS {c.radial_rms:.6g} mm")
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, list(c.patches))
+            item.setData(QtCore.Qt.ItemDataRole.UserRole + 1, c_index)
+            for patch in c.patches:
                 self.entity_rows[patch] = self.entities.count()
             self.entities.addItem(item)
         self.draw_axes(self.project.graph.get("axes"))

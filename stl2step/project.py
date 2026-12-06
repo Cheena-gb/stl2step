@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 
 from .base import reconstruct_base
 from .box import reconstruct_box
+from .cylinders import fit_cylinder
 from .graph import ModelGraph
 from .mesh import read_surface
 from .planes import PlaneIndex, base_candidates
@@ -66,6 +67,11 @@ class Project:
             return reconstruct_base(index, reference, _planes(index, groups), selection)
 
         self.graph.derived("base", ("reference_patch", "groups", "base_selection"), cached_base)
+        self.graph.source("cylinder_groups", ())
+        self._cylinder = lru_cache(maxsize=256)(
+            lambda patches: fit_cylinder(self.graph.get("plane_index"), patches))
+        self.graph.derived("cylinders", ("cylinder_groups",),
+                           lambda groups: [self._cylinder(group) for group in groups])
         self.commands = []
         self.cursor = 0
         self.history_limit = 0
@@ -100,6 +106,11 @@ class Project:
             index = self.graph.get("plane_index")
             self._record("add_planes", [[int(index.cells[p][0]) for p in group] for group in groups])
 
+    def accept_cylinders(self, cylinders):
+        if cylinders:
+            cells = self.graph.get("plane_index").cells
+            self._record("add_cylinders", [[int(cells[p][0]) for p in c.patches] for c in cylinders])
+
     def set_base(self, percentage, entries):
         self._record("base_selection", [percentage, entries])
 
@@ -118,7 +129,7 @@ class Project:
         self._trim_history()
 
     def _state(self):
-        return {k: self.graph.get(k) for k in ("reference_triangle", "groups", "rotation", "settings", "base_selection")}
+        return {k: self.graph.get(k) for k in ("reference_triangle", "groups", "rotation", "settings", "base_selection", "cylinder_groups")}
 
     def _install(self, state):
         for key, value in state.items():
@@ -151,9 +162,10 @@ class Project:
                     raise ValueError("基礎平面の参照または移動量が無効です。")
                 selected[index] = offset
             state[node] = (percentage, tuple(selected.items()))
-        elif node == "add_planes" and isinstance(value, list) and value:
-            groups = list(state["groups"])
-            used = {patch for group in groups for patch in group}
+        elif node in {"add_planes", "add_cylinders"} and isinstance(value, list) and value:
+            key = "groups" if node == "add_planes" else "cylinder_groups"
+            groups = list(state[key])
+            used = {patch for g in state["groups"] + state["cylinder_groups"] for patch in g}
             for triangles in value:
                 if not isinstance(triangles, list) or not triangles:
                     raise ValueError("空の面グループです。")
@@ -166,14 +178,16 @@ class Project:
                         raise ValueError("面片が複数の確定面に含まれています。")
                     group.append(patch)
                     used.add(patch)
+                if node == "add_cylinders":
+                    self._cylinder(tuple(group))
                 groups.append(tuple(group))
-            state["groups"] = tuple(groups)
+            state[key] = tuple(groups)
         else:
             raise ValueError("編集操作の種類または値が無効です。")
 
     @staticmethod
     def _initial_state():
-        return {"reference_triangle": None, "rotation": 0.0, "groups": (), "settings": DEFAULT_SETTINGS, "base_selection": None}
+        return {"reference_triangle": None, "rotation": 0.0, "groups": (), "settings": DEFAULT_SETTINGS, "base_selection": None, "cylinder_groups": ()}
 
     def seek(self, cursor):
         if type(cursor) is not int or not 0 <= cursor <= len(self.commands):
@@ -213,10 +227,11 @@ class Project:
         for key in ("reference_triangle", "rotation", "settings"):
             if state[key] != self._initial_state()[key]:
                 ops.append({"node": key, "value": state[key]})
-        if state["groups"]:
-            cells = self.graph.get("plane_index").cells
-            ids = [[int(cells[p][0]) for p in group] for group in state["groups"]]
-            ops.append({"node": "add_planes", "value": ids})
+        for key, node in (("groups", "add_planes"), ("cylinder_groups", "add_cylinders")):
+            if state[key]:
+                cells = self.graph.get("plane_index").cells
+                ids = [[int(cells[p][0]) for p in group] for group in state[key]]
+                ops.append({"node": node, "value": ids})
         if state["base_selection"] is not None:
             ops.append({"node": "base_selection", "value": state["base_selection"]})
         return ops
@@ -228,7 +243,7 @@ class Project:
         if hashlib.sha256(self.source.read_bytes()).hexdigest() != self.digest:
             raise ValueError("作業中に参照STLが変更されました。")
         doc = {
-            "schema_version": 2,
+            "schema_version": 3,
             "source": {"path": Path(os.path.relpath(self.source, path.parent)).as_posix(),
                        "sha256": self.digest, "unit": self.unit},
             "nodes": self.graph.dependencies,
@@ -249,7 +264,7 @@ class Project:
         path = Path(path)
         doc = json.loads(path.read_text(encoding="utf-8"))
         try:
-            if type(doc["schema_version"]) is not int or doc["schema_version"] not in (1, 2):
+            if type(doc["schema_version"]) is not int or doc["schema_version"] not in (1, 2, 3):
                 raise ValueError("未対応のプロジェクト形式です。")
             source = doc["source"]
             relative = source["path"]
@@ -260,13 +275,18 @@ class Project:
                 raise ValueError("参照STLのSHA-256が無効です。")
             project = cls(path.parent / relative, source["unit"], digest)
             nodes = {k: list(v) for k, v in project.graph.dependencies.items()}
-            if doc["nodes"] != (V1_NODES if doc["schema_version"] == 1 else nodes):
+            if doc["schema_version"] == 1:
+                nodes = V1_NODES
+            elif doc["schema_version"] == 2:
+                for node in ("cylinders", "cylinder_groups"):
+                    nodes.pop(node)
+            if doc["nodes"] != nodes:
                 raise ValueError("ノード間の依存参照が無効です。")
             commands = doc["commands"]
             if not isinstance(commands, list):
                 raise ValueError("操作履歴が無効です。")
             state = project._initial_state()
-            if doc["schema_version"] == 2:
+            if doc["schema_version"] >= 2:
                 baseline = doc.get("baseline", [])
                 if not isinstance(baseline, list):
                     raise ValueError("履歴の開始状態が無効です。")

@@ -119,3 +119,21 @@ class PlanarWorkbench(unittest.TestCase):
         self.assertEqual((reopened.reference, reopened.history_limit), (0, 2))
         reopened.seek(1)
         self.assertEqual(reopened.graph.get("rotation"), 12)
+
+    def test_version_two_project_with_redo(self):
+        trimesh.creation.box().export(self.source)
+        p = Project(self.source, "mm")
+        p.select_patch(0)
+        p.rotate(20)
+        p.seek(1)
+        target = self.root / "v2.json"
+        p.save(target)
+        doc = json.loads(target.read_text())
+        doc["schema_version"] = 2
+        for node in ("cylinders", "cylinder_groups"):
+            del doc["nodes"][node]
+        target.write_text(json.dumps(doc))
+        loaded = Project.open(target)
+        self.assertEqual(loaded.reference, 0)
+        loaded.seek(2)
+        self.assertEqual(loaded.graph.get("rotation"), 20)

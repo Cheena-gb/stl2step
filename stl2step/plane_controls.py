@@ -87,3 +87,33 @@ def base_dialog(parent, project):
     if dialog.exec():
         return percentage.value(), [[i, float(table.item(row, 2).text())] for row, i in enumerate(ordered)
                                     if table.item(row, 0).checkState() == check.Checked]
+
+
+def choose_cylinders(parent, candidates, preview):
+    """Return only the candidates explicitly selected for the entity list."""
+    from PySide6.QtCore import Qt
+    dialog = qt.QDialog(parent)
+    dialog.setWindowTitle("確定する円筒候補")
+    layout = qt.QVBoxLayout(dialog)
+    layout.addWidget(qt.QLabel("法線の向き・半径・誤差を確認し、採用する候補にチェックしてください。"))
+    listing = qt.QListWidget()
+    for c in candidates:
+        direction = "内向き" if c.inward else "外向き"
+        text = (f"面片 {c.patches[0]+1} 他 | {direction} | R {c.radius:.5g} mm | "
+                f"高さ {c.height:.5g} mm | 範囲 {c.coverage:.1f}° | 最大誤差 {c.radial_max:.3g} mm")
+        item = qt.QListWidgetItem(text)
+        item.setCheckState(Qt.CheckState.Unchecked)
+        listing.addItem(item)
+    listing.currentRowChanged.connect(lambda i: preview(candidates[i]) if i >= 0 else None)
+    listing.setCurrentRow(0)
+    layout.addWidget(listing)
+    buttons = qt.QDialogButtonBox(qt.QDialogButtonBox.StandardButton.Ok |
+                                  qt.QDialogButtonBox.StandardButton.Cancel)
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    dialog.resize(670, 380)
+    if dialog.exec():
+        return [c for i, c in enumerate(candidates)
+                if listing.item(i).checkState() == Qt.CheckState.Checked]
+    return []

@@ -19,6 +19,11 @@ class PlaneIndex:
         self.surface = surface
         order = np.argsort(surface.patch_ids, kind="stable")
         self.cells = np.split(order, np.cumsum(np.bincount(surface.patch_ids))[:-1])
+        self.neighbours = [set() for _ in self.cells]
+        for left, right in surface.patch_ids[surface.mesh.face_adjacency]:
+            if left != right:
+                self.neighbours[left].add(right)
+                self.neighbours[right].add(left)
         self.patches = [self.fit((i,)) for i in range(len(self.cells))]
         self.normals = np.stack([p.normal for p in self.patches])
         self.centres = np.stack([p.centre for p in self.patches])
