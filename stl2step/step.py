@@ -17,7 +17,7 @@ def read_step(path: Path):
     return shape
 
 
-def write_step(shape, target: Path):
+def write_step(shape, target: Path, *, verify=None):
     with TemporaryDirectory(dir=target.parent) as directory:
         staged = Path(directory) / "part.step"
         writer = STEPControl_Writer()
@@ -26,5 +26,7 @@ def write_step(shape, target: Path):
         if writer.Write(str(staged)) != IFSelect_RetDone:
             raise OSError("STEPを書き込めません。")
         verified = read_step(staged)
+        if verify is not None:
+            verify(verified)
         staged.replace(target)
         return verified
