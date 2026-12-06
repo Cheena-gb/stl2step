@@ -64,7 +64,7 @@ class ProjectTest(unittest.TestCase):
             trimesh.creation.box().export(source)
             project = Project(source, "mm")
             project.select_patch(1)
-            for invalid in ({"schema_version": 2}, {"cursor": -1}, {"nodes": {}},
+            for invalid in ({"schema_version": 99}, {"cursor": -1}, {"nodes": {}},
                             {"commands": [{"node": "reference_triangle", "value": 99}]}):
                 project.save(path)
                 doc = json.loads(path.read_text())

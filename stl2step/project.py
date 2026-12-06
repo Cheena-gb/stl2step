@@ -4,12 +4,15 @@ import io
 import json
 import math
 import os
+from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 
+from .base import reconstruct_base
 from .box import reconstruct_box
 from .graph import ModelGraph
 from .mesh import read_surface
+from .planes import PlaneIndex, base_candidates
 
 
 FILTERS = ("percent", "coverage", "area")
@@ -17,6 +20,16 @@ FILTERS = ("percent", "coverage", "area")
 
 def _patch(surface, triangle):
     return None if triangle is None else int(surface.patch_ids[triangle])
+
+
+# Trial defaults for Q1. Distances and areas use mm and mm².
+DEFAULT_SETTINGS = (0.1, 0.01, 10.0, 1.0, False)
+V1_NODES = {"surface": [], "reference_triangle": [],
+            "reference_patch": ["surface", "reference_triangle"], "box": ["surface", "reference_patch"]}
+
+
+def _planes(index, groups):
+    return [index.fit(group) if len(group) > 1 else index.patches[group[0]] for group in groups]
 
 
 class Project:
@@ -33,9 +46,30 @@ class Project:
         self.graph.source("surface", read_surface(io.BytesIO(data), unit))
         self.graph.source("reference_triangle", None)
         self.graph.derived("reference_patch", ("surface", "reference_triangle"), _patch)
-        self.graph.derived("box", ("surface", "reference_patch"), reconstruct_box)
+        surface = self.surface
+        box_cache = lru_cache(maxsize=3)(lambda patch: reconstruct_box(surface, patch))
+        self.graph.derived("box", ("surface", "reference_patch"), lambda _, patch: box_cache(patch))
+        self.graph.source("rotation", 0.0)
+        self.graph.source("groups", ())
+        self.graph.source("settings", DEFAULT_SETTINGS)
+        self.graph.derived("plane_index", ("surface",), PlaneIndex)
+        self.graph.derived("axes", ("plane_index", "reference_patch", "rotation"),
+                           lambda index, patch, deg: None if patch is None else index.axes(patch, deg))
+        self.graph.derived("planes", ("plane_index", "groups"), _planes)
+        self.graph.derived("candidates", ("planes", "plane_index", "reference_patch", "settings"),
+                           lambda planes, index, ref, opts: [] if ref is None else base_candidates(
+                               planes, index.patches[ref].normal, *opts[2:]))
+        self.graph.source("base_selection", None)
+        @lru_cache(maxsize=3)
+        def cached_base(reference, groups, selection):
+            index = self.graph.get("plane_index")
+            return reconstruct_base(index, reference, _planes(index, groups), selection)
+
+        self.graph.derived("base", ("reference_patch", "groups", "base_selection"), cached_base)
         self.commands = []
         self.cursor = 0
+        self.history_limit = 0
+        self.checkpoints = {0: self._initial_state()}
         self.view_filter = ("percent", 30.0)
 
     @property
@@ -52,16 +86,140 @@ class Project:
         if self.reference == patch:
             return
         triangle = int((self.surface.patch_ids == patch).nonzero()[0][0])
-        self.commands[self.cursor:] = [{"node": "reference_triangle", "value": triangle}]
+        self._record("reference_triangle", triangle)
+
+    def rotate(self, degrees):
+        self._record("rotation", degrees)
+
+    def configure(self, settings):
+        self._record("settings", list(settings))
+
+    def accept_planes(self, groups):
+        if groups:
+            # Persist input triangle identifiers, independent of list ordering.
+            index = self.graph.get("plane_index")
+            self._record("add_planes", [[int(index.cells[p][0]) for p in group] for group in groups])
+
+    def set_base(self, percentage, entries):
+        self._record("base_selection", [percentage, entries])
+
+    def _record(self, node, value):
+        command = {"node": node, "value": value}
+        state = self._state()
+        self._apply(state, command)
+        if state == self._state():
+            return
+        self.commands[self.cursor:] = [command]
+        self.checkpoints = {i: cp for i, cp in self.checkpoints.items() if i <= self.cursor}
         self.cursor += 1
-        self.graph.replace("reference_triangle", triangle)
+        if self.cursor % 32 == 0:
+            self.checkpoints[self.cursor] = state.copy()
+        self._install(state)
+        self._trim_history()
+
+    def _state(self):
+        return {k: self.graph.get(k) for k in ("reference_triangle", "groups", "rotation", "settings", "base_selection")}
+
+    def _install(self, state):
+        for key, value in state.items():
+            if self.graph.get(key) != value:
+                self.graph.replace(key, value)
+
+    def _apply(self, state, command):
+        node, value = command["node"], command["value"]
+        size = len(self.surface.patch_ids)
+        if node == "reference_triangle" and type(value) is int and 0 <= value < size:
+            state[node] = value
+            state["base_selection"] = None
+            state["rotation"] = 0.0
+        elif node == "rotation" and type(value) in (float, int) and -180 <= value <= 180:
+            state[node] = value
+        elif node == "settings" and isinstance(value, list) and len(value) == 5:
+            if (not all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in value[:4])
+                    or value[0] >= 90 or value[3] > 90 or type(value[4]) is not bool):
+                raise ValueError("平面判定の設定が無効です。")
+            state[node] = tuple(value)
+        elif node == "base_selection" and isinstance(value, list) and len(value) == 2:
+            percentage, entries = value
+            if (state["reference_triangle"] is None or type(percentage) is not int
+                    or not 0 <= percentage <= 100 or not isinstance(entries, list)):
+                raise ValueError("基礎平面の選択が無効です。")
+            selected = {}
+            for index, offset in entries:
+                if (type(index) is not int or not 0 <= index < len(state["groups"])
+                        or index in selected or type(offset) not in (int, float) or not math.isfinite(offset)):
+                    raise ValueError("基礎平面の参照または移動量が無効です。")
+                selected[index] = offset
+            state[node] = (percentage, tuple(selected.items()))
+        elif node == "add_planes" and isinstance(value, list) and value:
+            groups = list(state["groups"])
+            used = {patch for group in groups for patch in group}
+            for triangles in value:
+                if not isinstance(triangles, list) or not triangles:
+                    raise ValueError("空の面グループです。")
+                group = []
+                for tri in triangles:
+                    if type(tri) is not int or not 0 <= tri < size:
+                        raise ValueError("三角形番号が無効です。")
+                    patch = int(self.surface.patch_ids[tri])
+                    if patch in used:
+                        raise ValueError("面片が複数の確定面に含まれています。")
+                    group.append(patch)
+                    used.add(patch)
+                groups.append(tuple(group))
+            state["groups"] = tuple(groups)
+        else:
+            raise ValueError("編集操作の種類または値が無効です。")
+
+    @staticmethod
+    def _initial_state():
+        return {"reference_triangle": None, "rotation": 0.0, "groups": (), "settings": DEFAULT_SETTINGS, "base_selection": None}
 
     def seek(self, cursor):
         if type(cursor) is not int or not 0 <= cursor <= len(self.commands):
             raise ValueError("操作履歴の位置が無効です。")
+        self._install(self._state_at(cursor))
         self.cursor = cursor
-        value = self.commands[cursor-1]["value"] if cursor else None
-        self.graph.replace("reference_triangle", value)
+        self._trim_history()
+
+    def _state_at(self, cursor):
+        start = max(i for i in self.checkpoints if i <= cursor)
+        state = self.checkpoints[start].copy()
+        for i in range(start, cursor):
+            self._apply(state, self.commands[i])
+            if (i + 1) % 32 == 0:
+                self.checkpoints[i + 1] = state.copy()
+        return state
+
+    def set_history_limit(self, limit):
+        if type(limit) is not int or limit < 0:
+            raise ValueError("履歴上限は0以上の整数で指定してください。")
+        self.history_limit = limit
+        self._trim_history()
+
+    def _trim_history(self):
+        if not self.history_limit or self.cursor <= self.history_limit:
+            return
+        skip = self.cursor - self.history_limit
+        baseline = self._state_at(skip)
+        self.checkpoints = {i-skip: cp for i, cp in self.checkpoints.items() if i > skip}
+        self.checkpoints[0] = baseline
+        del self.commands[:skip]
+        self.cursor -= skip
+
+    def _baseline_commands(self):
+        state = self.checkpoints[0]
+        ops = []
+        for key in ("reference_triangle", "rotation", "settings"):
+            if state[key] != self._initial_state()[key]:
+                ops.append({"node": key, "value": state[key]})
+        if state["groups"]:
+            cells = self.graph.get("plane_index").cells
+            ids = [[int(cells[p][0]) for p in group] for group in state["groups"]]
+            ops.append({"node": "add_planes", "value": ids})
+        if state["base_selection"] is not None:
+            ops.append({"node": "base_selection", "value": state["base_selection"]})
+        return ops
 
     def save(self, path):
         path = Path(path).resolve()
@@ -70,11 +228,13 @@ class Project:
         if hashlib.sha256(self.source.read_bytes()).hexdigest() != self.digest:
             raise ValueError("作業中に参照STLが変更されました。")
         doc = {
-            "schema_version": 1,
+            "schema_version": 2,
             "source": {"path": Path(os.path.relpath(self.source, path.parent)).as_posix(),
                        "sha256": self.digest, "unit": self.unit},
             "nodes": self.graph.dependencies,
             "commands": self.commands,
+            "baseline": self._baseline_commands(),
+            "history_limit": self.history_limit,
             "cursor": self.cursor,
             "view": {"method": self.view_filter[0], "threshold": self.view_filter[1]},
         }
@@ -89,7 +249,7 @@ class Project:
         path = Path(path)
         doc = json.loads(path.read_text(encoding="utf-8"))
         try:
-            if type(doc["schema_version"]) is not int or doc["schema_version"] != 1:
+            if type(doc["schema_version"]) is not int or doc["schema_version"] not in (1, 2):
                 raise ValueError("未対応のプロジェクト形式です。")
             source = doc["source"]
             relative = source["path"]
@@ -100,15 +260,26 @@ class Project:
                 raise ValueError("参照STLのSHA-256が無効です。")
             project = cls(path.parent / relative, source["unit"], digest)
             nodes = {k: list(v) for k, v in project.graph.dependencies.items()}
-            if doc["nodes"] != nodes:
+            if doc["nodes"] != (V1_NODES if doc["schema_version"] == 1 else nodes):
                 raise ValueError("ノード間の依存参照が無効です。")
             commands = doc["commands"]
             if not isinstance(commands, list):
                 raise ValueError("操作履歴が無効です。")
-            for cmd in commands:
-                if (cmd["node"] != "reference_triangle" or type(cmd["value"]) is not int
-                        or not 0 <= cmd["value"] < len(project.surface.patch_ids)):
-                    raise ValueError("基準面の操作履歴が無効です。")
+            state = project._initial_state()
+            if doc["schema_version"] == 2:
+                baseline = doc.get("baseline", [])
+                if not isinstance(baseline, list):
+                    raise ValueError("履歴の開始状態が無効です。")
+                for cmd in baseline:
+                    project._apply(state, cmd)
+                project.checkpoints[0] = state.copy()
+                project.set_history_limit(doc.get("history_limit", 0))
+            for i, cmd in enumerate(commands, 1):
+                if doc["schema_version"] == 1 and cmd["node"] != "reference_triangle":
+                    raise ValueError("旧形式の操作履歴が無効です。")
+                project._apply(state, cmd)
+                if i % 32 == 0:
+                    project.checkpoints[i] = state.copy()
             project.commands = commands
             project.seek(doc["cursor"])
             method, value = doc["view"]["method"], doc["view"]["threshold"]

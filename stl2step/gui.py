@@ -7,7 +7,8 @@ import pyvista as pv
 from PySide6 import QtCore, QtWidgets as qt
 from pyvistaqt import QtInteractor
 
-from .faceted import export_faceted
+from .faceted import build_solid, export_faceted
+from .plane_controls import base_dialog, settings_dialog
 from .project import FILTERS, Project
 from .step import write_step
 
@@ -43,6 +44,10 @@ class Window(qt.QMainWindow):
         tools.addAction("STLを開く", self.open_stl)
         self.case_action = tools.addAction("面を保ってSTEP出力", self.export_case)
         self.case_action.setEnabled(False)
+        self.base_action = tools.addAction("凸の基礎形状を組立…", self.edit_base)
+        self.save_base_action = tools.addAction("基礎形状をSTEP出力", self.export_base)
+        self.base_action.setEnabled(False)
+        self.save_base_action.setEnabled(False)
         self.reference_action = tools.addAction("基準面に指定", self.set_reference)
         self.export_action = tools.addAction("直方体をSTEP出力", self.export)
         self.reference_action.setEnabled(False)
@@ -54,6 +59,8 @@ class Window(qt.QMainWindow):
         self.save_action.setShortcut("Ctrl+S")
         self.save_as_action = file_menu.addAction("名前を付けて保存…", lambda: self.save_project(True))
         edit_menu = self.menuBar().addMenu("編集")
+        self.limit_action = edit_menu.addAction("Undo履歴の上限…", self.set_history_limit)
+        self.limit_action.setEnabled(False)
         self.undo_action = edit_menu.addAction("元に戻す", lambda: self.step_history(-1))
         self.undo_action.setShortcut("Ctrl+Z")
         self.redo_action = edit_menu.addAction("やり直す", lambda: self.step_history(1))
@@ -74,9 +81,32 @@ class Window(qt.QMainWindow):
         self.threshold.setValue(30)
         layout.addWidget(self.method)
         layout.addWidget(self.threshold)
+        self.plane_tools = qt.QGroupBox("平面の編集")
+        commands = qt.QGridLayout(self.plane_tools)
+        self.rotation = qt.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.rotation.setRange(-180, 180)
+        self.angle_label = qt.QLabel()
+        self.rotation.setTracking(False)
+        self.rotation.sliderMoved.connect(self.preview_rotation)
+        self.rotation.valueChanged.connect(self.set_rotation)
+        commands.addWidget(self.angle_label, 0, 0)
+        commands.addWidget(self.rotation, 0, 1)
+        for k, (text, handler) in enumerate([
+            ("表示中の面を自動判定", self.detect_planes), ("選択面を確定", self.confirm_plane),
+            ("許容値・基礎平面…", self.configure_planes), ("選択から許容値を取得", self.use_tolerance),
+        ]):
+            button = qt.QPushButton(text)
+            button.clicked.connect(handler)
+            commands.addWidget(button, 1 + k // 2, k % 2)
+        self.fit_info = qt.QLabel()
+        self.fit_info.setWordWrap(True)
+        commands.addWidget(self.fit_info, 3, 0, 1, 2)
+        layout.addWidget(self.plane_tools)
+        self.plane_tools.setEnabled(False)
         lists = qt.QHBoxLayout()
         layout.addLayout(lists)
         self.patches = qt.QListWidget()
+        self.patches.setSelectionMode(qt.QAbstractItemView.SelectionMode.ExtendedSelection)
         self.entities = qt.QListWidget()
         for title, widget in [("面片", self.patches), ("確定要素", self.entities)]:
             column = qt.QVBoxLayout()
@@ -88,7 +118,8 @@ class Window(qt.QMainWindow):
 
         self.method.currentIndexChanged.connect(self.change_method)
         self.threshold.valueChanged.connect(self.refresh)
-        self.patches.currentRowChanged.connect(self.highlight)
+        self.patches.itemSelectionChanged.connect(self.highlight)
+        self.entities.currentItemChanged.connect(self.highlight_entity)
         self.view.enable_surface_point_picking(
             callback=self.pick, picker="cell", use_picker=True,
             show_message=False, show_point=False,
@@ -109,8 +140,15 @@ class Window(qt.QMainWindow):
         if current != self.project.view_filter:
             self.project.view_filter = current
             self.dirty = True
+        used = {i for group in self.project.graph.get("groups") for i in group}
+        self.patch_rows = {}
         for i in self.surface.visible(mode, self.threshold.value()):
-            self.patches.addItem(f"{i+1}   {self.surface.areas[i]:.6g} mm²")
+            if i not in used:
+                item = qt.QListWidgetItem(f"{i+1}   {self.surface.areas[i]:.6g} mm²")
+                item.setData(QtCore.Qt.ItemDataRole.UserRole, i)
+                self.patch_rows[i] = self.patches.count()
+                self.patches.addItem(item)
+        self.highlight()
 
     def open_stl(self):
         name, _ = qt.QFileDialog.getOpenFileName(self, "STLを開く", "", "STL (*.stl *.STL)")
@@ -142,6 +180,7 @@ class Window(qt.QMainWindow):
         self.project_path = path
         self.save_action.setEnabled(True)
         self.save_as_action.setEnabled(True)
+        self.limit_action.setEnabled(True)
         method, value = project.view_filter
         with QtCore.QSignalBlocker(self.method), QtCore.QSignalBlocker(self.threshold):
             self.method.setCurrentIndex(FILTERS.index(method))
@@ -196,26 +235,132 @@ class Window(qt.QMainWindow):
         if self.surface is None or cell < 0:
             return
         i = int(self.surface.patch_ids[cell])
-        if i >= self.patches.count():
-            self.statusBar().showMessage(f"面片 {i+1} は絞り込み対象外です。表示条件を変更してください。")
-            return
-        self.patches.setCurrentRow(i)
+        if i in self.patch_rows:
+            # Accumulate source patches with Ctrl + right click.
+            item = self.patches.item(self.patch_rows[i])
+            if qt.QApplication.keyboardModifiers() & QtCore.Qt.KeyboardModifier.ControlModifier:
+                item.setSelected(not item.isSelected())
+            else:
+                self.patches.setCurrentItem(item)
+        elif i in self.entity_rows:
+            self.entities.setCurrentRow(self.entity_rows[i])
+        else:
+            self.statusBar().showMessage(f"面片 {i+1} は絞り込み対象外です。")
 
-    def highlight(self, row):
+    def selected_ids(self):
+        return sorted(item.data(QtCore.Qt.ItemDataRole.UserRole) for item in self.patches.selectedItems())
+
+    def show_cells(self, ids):
         self.view.remove_actor("selection", render=False)
-        self.reference_action.setEnabled(row >= 0)
-        if row >= 0:
-            cells = np.flatnonzero(self.surface.patch_ids == row)
+        if ids:
+            cells = np.flatnonzero(np.isin(self.surface.patch_ids, ids))
             self.view.add_mesh(self.poly.extract_cells(cells), name="selection",
                                color="gold", pickable=False, reset_camera=False)
         self.view.render()
 
+    def highlight(self):
+        ids = self.selected_ids()
+        self.reference_action.setEnabled(len(ids) == 1)
+        self.show_cells(ids)
+        self.view.remove_actor("fit", render=False)
+        self.fit_info.clear()
+        if len(ids) >= 2:
+            plane = self.project.graph.get("plane_index").fit(ids)
+            self.fit_info.setText(f"平均面：最大法線差 {plane.angle_error:.5g}°、"
+                                  f"最大距離 {plane.distance_error:.5g} mm")
+            size = max(np.sqrt(plane.area), 1e-5)
+            preview = pv.Plane(center=plane.centre, direction=plane.normal, i_size=size, j_size=size)
+            self.view.add_mesh(preview, name="fit", color="cyan", opacity=0.35,
+                               pickable=False, reset_camera=False)
+        self.view.render()
+
+    def highlight_entity(self, item, previous):
+        if item is None:
+            return
+        ids = item.data(QtCore.Qt.ItemDataRole.UserRole)
+        if ids:
+            self.patches.clearSelection()
+            self.show_cells(ids)
+            self.reference_action.setEnabled(True)
+
     def set_reference(self):
-        row = self.patches.currentRow()
-        if row >= 0 and self.project.reference != row:
-            self.project.select_patch(row)
-            self.dirty = True
-            self.sync_reference()
+        ids = self.selected_ids()
+        if not ids and self.entities.currentItem():
+            ids = self.entities.currentItem().data(QtCore.Qt.ItemDataRole.UserRole)
+        if ids and self.project.reference != ids[0]:
+            self.project.select_patch(ids[0])
+            self.edited()
+
+    def edited(self):
+        self.dirty = True
+        self.sync_reference()
+
+    def configure_planes(self):
+        values = settings_dialog(self, self.project.graph.get("settings"))
+        if values is not None:
+            self.project.configure(values)
+            self.edited()
+
+    def use_tolerance(self):
+        ids = self.selected_ids()
+        if len(ids) < 2:
+            self.statusBar().showMessage("許容値を測る面片を2つ以上選択してください。")
+            return
+        index = self.project.graph.get("plane_index")
+        seed = index.patches[ids[0]]
+        # Match the detector: measure deviations from its largest seed.
+        angle = np.rad2deg(np.arccos(np.clip((index.normals[ids] @ seed.normal).min(), -1, 1)))
+        if angle >= 90:
+            self.statusBar().showMessage("同じ向きの面片を選択してください。")
+            return
+        points = self.surface.mesh.triangles[np.concatenate([index.cells[i] for i in ids])]
+        distance = float(np.max(np.abs((points - seed.centre) @ seed.normal)))
+        settings = self.project.graph.get("settings")
+        self.project.configure([float(angle), distance, *settings[2:]])
+        self.edited()
+        self.statusBar().showMessage(f"自動判定の許容値：{angle:.5g}° / {distance:.5g} mm")
+
+    def confirm_plane(self):
+        ids = self.selected_ids()
+        if ids:
+            self.project.accept_planes([ids])
+            self.edited()
+
+    def detect_planes(self):
+        if self.patch_rows:
+            groups = self.project.graph.get("plane_index").detect(
+                list(self.patch_rows), *self.project.graph.get("settings")[:2])
+            self.project.accept_planes(groups)
+            self.edited()
+            self.statusBar().showMessage(f"{sum(map(len, groups))}面片から{len(groups)}平面を確定しました。")
+
+    def draw_axes(self, axes):
+        for j, color in enumerate(("red", "limegreen", "royalblue")):
+            name = f"axis-{j}"
+            self.view.remove_actor(name, render=False)
+            if axes is not None:
+                centre = self.project.graph.get("plane_index").patches[self.project.reference].centre
+                arrow = pv.Arrow(start=centre, direction=axes[:, j], scale=self.surface.mesh.scale * 0.12)
+                self.view.add_mesh(arrow, color=color, name=name, pickable=False,
+                                   reset_camera=False, render=False)
+        self.view.render()
+
+    def preview_rotation(self, angle):
+        if self.project.reference is not None:
+            self.angle_label.setText(f"面内回転 {angle}°")
+            self.draw_axes(self.project.graph.get("plane_index").axes(self.project.reference, angle))
+
+    def set_rotation(self, angle):
+        if self.project.reference is not None:
+            self.project.rotate(angle)
+            self.edited()
+
+    def set_history_limit(self):
+        limit, ok = qt.QInputDialog.getInt(self, "Undo履歴", "残す操作数（0は無制限）。超過分は開始状態に畳み込みます。",
+                                            self.project.history_limit, 0, 10000000)
+        if ok and limit != self.project.history_limit:
+            self.project.set_history_limit(limit)
+            self.edited()
 
     def step_history(self, delta):
         self.project.seek(self.project.cursor + delta)
@@ -224,12 +369,80 @@ class Window(qt.QMainWindow):
 
     def sync_reference(self):
         reference = self.project.reference
+        self.refresh()
         self.entities.clear()
+        self.entity_rows = {}
+        self.plane_tools.setEnabled(True)
+        self.rotation.setEnabled(reference is not None)
+        angle = self.project.graph.get("rotation")
+        with QtCore.QSignalBlocker(self.rotation):
+            self.rotation.setValue(int(angle))
+        self.angle_label.setText(f"面内回転 {angle}°")
         if reference is not None:
-            self.entities.addItem(f"基準平面：面片 {reference + 1}")
+            item = qt.QListWidgetItem(f"基準平面：面片 {reference + 1}")
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, [reference])
+            self.entities.addItem(item)
+        axes = self.project.graph.get("axes")
+        planes = self.project.graph.get("planes")
+        base = set(self.project.graph.get("candidates"))
+        for i in sorted(range(len(planes)), key=lambda i: -planes[i].area):
+            plane = planes[i]
+            prefix = "基礎候補" if i in base else "平面"
+            item = qt.QListWidgetItem(f"{prefix} {i+1}   {plane.area:.6g} mm²（{len(plane.patches)}片）")
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, list(plane.patches))
+            if axes is not None:
+                local = plane.normal @ axes
+                item.setToolTip("作業座標系の法線：(" + ", ".join(f"{v:.5f}" for v in local) + ")")
+            for patch in plane.patches:
+                self.entity_rows[patch] = self.entities.count()
+            self.entities.addItem(item)
+        self.draw_axes(self.project.graph.get("axes"))
+        self.preview_base()
         self.export_action.setEnabled(reference is not None)
         self.undo_action.setEnabled(self.project.cursor > 0)
         self.redo_action.setEnabled(self.project.cursor < len(self.project.commands))
+
+    def edit_base(self):
+        try:
+            choice = base_dialog(self, self.project)
+            if choice is not None:
+                self.project.set_base(*choice)
+                self.edited()
+        except (ValueError, RuntimeError) as exc:
+            qt.QMessageBox.warning(self, "基礎形状", str(exc))
+
+    def preview_base(self):
+        self.view.remove_actor("base", render=False)
+        self.base_action.setEnabled(self.project.reference is not None and bool(self.project.graph.get("groups")))
+        self.save_base_action.setEnabled(False)
+        if self.project.graph.get("base_selection") is None:
+            self.view.render()
+            return
+        try:
+            mesh = self.project.graph.get("base")
+        except ValueError as exc:
+            self.statusBar().showMessage(str(exc))
+            self.view.render()
+            return
+        cells = np.column_stack((np.full(len(mesh.faces), 3), mesh.faces))
+        poly = pv.PolyData(mesh.vertices, cells)
+        self.view.add_mesh(poly, color="lightgreen", opacity=0.45, show_edges=True, name="base",
+                           pickable=False, reset_camera=False)
+        self.save_base_action.setEnabled(True)
+        self.statusBar().showMessage(f"基礎形状の体積：{mesh.volume:.6g} mm³")
+
+    def export_base(self):
+        filename, _ = qt.QFileDialog.getSaveFileName(self, "基礎形状を保存", "", "STEP (*.step *.stp)")
+        if filename:
+            try:
+                path = Path(filename)
+                if path.suffix.lower() not in {".step", ".stp"}:
+                    raise ValueError("保存先には.stepまたは.stpを指定してください。")
+                shape = build_solid(self.project.graph.get("base"))
+                write_step(shape, path)
+                self.statusBar().showMessage(f"{path.name} を保存しました。")
+            except Exception as exc:
+                qt.QMessageBox.warning(self, "基礎形状の出力", str(exc))
 
     def export(self):
         try:
