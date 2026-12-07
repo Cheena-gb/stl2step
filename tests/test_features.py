@@ -130,7 +130,7 @@ class AnalyticFeatures(unittest.TestCase):
             p.save(target)
             doc = json.loads(target.read_text())
             doc["schema_version"] = 4
-            for node in ("sphere_groups", "spheres", "operations", "machined"):
+            for node in ("sphere_groups", "spheres", "operations", "machined", "dimensions", "unit_rules"):
                 doc["nodes"].pop(node)
             target.write_text(json.dumps(doc))
             reopened = Project.open(target)

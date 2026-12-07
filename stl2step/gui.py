@@ -1,4 +1,5 @@
 """Qt workbench for inspecting STL patches and exporting STEP solids."""
+from dataclasses import replace
 import sys
 from pathlib import Path
 
@@ -17,6 +18,8 @@ from .plane_controls import (base_dialog, choose_cylinders, choose_surfaces,
                              cone_settings_dialog, settings_dialog)
 from .project import FILTERS, Project
 from .step import write_step
+from .unit_dialog import appearance_dialog, apply_theme, unit_dialog
+from .units import colors, wire_scores
 
 
 class ExportJob(QtCore.QThread):
@@ -69,6 +72,16 @@ class Window(qt.QMainWindow):
         self.save_action.setShortcut("Ctrl+S")
         self.save_as_action = file_menu.addAction("名前を付けて保存…", lambda: self.save_project(True))
         edit_menu = self.menuBar().addMenu("編集")
+        self.units_action = edit_menu.addAction("設計単位…", self.edit_units)
+        view_menu = self.menuBar().addMenu("表示")
+        self.wire_action = view_menu.addAction("設計単位でワイヤーを色分け")
+        self.wire_action.setCheckable(True)
+        self.wire_action.toggled.connect(self.toggle_wire)
+        self.appearance_action = view_menu.addAction("テーマと単位色…", self.edit_appearance)
+        for action in (self.units_action, self.wire_action, self.appearance_action):
+            action.setEnabled(False)
+        self.legend = qt.QLabel()
+        self.statusBar().addPermanentWidget(self.legend)
         self.cone_opts = edit_menu.addAction("円錐判定の条件…", self.configure_cones)
         self.cone_opts.setEnabled(False)
         self.limit_action = edit_menu.addAction("Undo履歴の上限…", self.set_history_limit)
@@ -191,10 +204,15 @@ class Window(qt.QMainWindow):
         cells = np.column_stack((np.full(len(mesh.faces), 3), mesh.faces))
         self.poly = pv.PolyData(mesh.vertices, cells)
         self.view.clear()
-        self.view.add_mesh(self.poly, show_edges=True, color="lightgray")
+        self.source_actor = self.view.add_mesh(self.poly, show_edges=True, color="lightgray")
         self.surface = surface
         self.case_action.setEnabled(True)
         self.project = project
+        for action in (self.units_action, self.wire_action, self.appearance_action):
+            action.setEnabled(True)
+        with QtCore.QSignalBlocker(self.wire_action):
+            self.wire_action.setChecked(project.appearance.wire)
+        apply_theme(self, project.appearance.theme)
         self.project_path = path
         self.save_action.setEnabled(True)
         self.save_as_action.setEnabled(True)
@@ -557,9 +575,56 @@ class Window(qt.QMainWindow):
             self.entities.addItem(item)
         self.draw_axes(self.project.graph.get("axes"))
         self.preview_base()
+        self.refresh_wire()
         self.export_action.setEnabled(reference is not None)
         self.undo_action.setEnabled(self.project.cursor > 0)
         self.redo_action.setEnabled(self.project.cursor < len(self.project.commands))
+
+    def edit_units(self):
+        result = unit_dialog(self, self.project)
+        if result is not None:
+            self.project.set_units(*result)
+            self.edited()
+
+    def toggle_wire(self, enabled):
+        self.project.appearance = replace(self.project.appearance, wire=enabled)
+        self.dirty = True
+        self.refresh_wire()
+
+    def edit_appearance(self):
+        prefs = appearance_dialog(self, self.project.appearance)
+        if prefs is not None and prefs != self.project.appearance:
+            self.project.appearance = prefs
+            self.dirty = True
+            apply_theme(self, prefs.theme)
+            self.refresh_wire()
+
+    def refresh_wire(self):
+        prefs = self.project.appearance
+        self.source_actor.prop.show_edges = not prefs.wire
+        self.view.remove_actor("unit-wire", render=False)
+        base_actor = self.view.renderer.actors.get("base")
+        if base_actor is not None:
+            base_actor.prop.show_edges = not prefs.wire and not self.machine_export.isEnabled()
+        self.legend.clear()
+        if prefs.wire:
+            mesh = (self.project.graph.get("base") if self.save_base_action.isEnabled()
+                    else self.surface.mesh)
+            edges = mesh.edges_unique
+            probabilities = wire_scores(mesh.vertices, edges, self.project.graph.get("dimensions"),
+                                        self.project.graph.get("unit_rules"), max(mesh.scale * 1e-6, .001))
+            wire = pv.PolyData()
+            wire.points = mesh.vertices
+            wire.lines = np.column_stack((np.full(len(edges), 2), edges)).ravel()
+            endpoints = (prefs.metric, prefs.imperial)
+            wire.cell_data["unit_rgb"] = colors(probabilities, endpoints)
+            self.view.add_mesh(wire, name="unit-wire", scalars="unit_rgb", rgb=True, lighting=False,
+                               line_width=2, pickable=False, reset_camera=False, show_scalar_bar=False)
+            middle = bytes(colors([.5], endpoints)[0]).hex()
+            self.legend.setText(f'<font color="{prefs.metric}">■</font> mm　'
+                                f'<font color="#{middle}">■</font> 不明　'
+                                f'<font color="{prefs.imperial}">■</font> inch')
+        self.view.render()
 
     def edit_base(self):
         try:
