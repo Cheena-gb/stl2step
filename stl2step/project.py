@@ -16,6 +16,7 @@ from .cylinders import fit_cylinder
 from .features import construct
 from .spheres import fit_sphere
 from .graph import ModelGraph
+from .inspection import validate_tolerance
 from .mesh import read_surface
 from .units import Appearance, dimensions, validate_rules
 from .planes import PlaneIndex, base_candidates
@@ -70,6 +71,7 @@ class Project:
                            dimensions)
         self.graph.source("unit_rules", ("auto", ()))
         self.appearance = Appearance()
+        self.inspection_tolerance = None
 
         @lru_cache(maxsize=3)
         def cached_base(reference, groups, selection):
@@ -332,7 +334,7 @@ class Project:
             "history_limit": self.history_limit,
             "cursor": self.cursor,
             "view": {"method": self.view_filter[0], "threshold": self.view_filter[1],
-                     "appearance": asdict(self.appearance)},
+                     "appearance": asdict(self.appearance), "inspection_tolerance": self.inspection_tolerance},
         }
         with TemporaryDirectory(dir=path.parent) as directory:
             staged = Path(directory) / "project.json"
@@ -409,6 +411,7 @@ class Project:
             project.view_filter = (method, value)
             if doc["schema_version"] >= 6:
                 project.appearance = Appearance(**doc["view"]["appearance"])
+                project.inspection_tolerance = validate_tolerance(doc["view"].get("inspection_tolerance"))
             return project
         except (KeyError, TypeError) as exc:
             raise ValueError("プロジェクトの必須項目または型が無効です。") from exc

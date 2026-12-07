@@ -12,12 +12,14 @@ from .cones import detect_cones, fit_cone
 from .cylinders import detect_cylinders, fit_cylinder
 from .feature_dialog import edit_operations
 from .features import export_features, preview_mesh
+from .inspection import boundary_distances, regions_for
+from .inspection_dialog import show_report
 from .spheres import detect_spheres, fit_sphere
 from .faceted import build_solid, export_faceted
 from .plane_controls import (base_dialog, choose_cylinders, choose_surfaces,
                              cone_settings_dialog, settings_dialog)
 from .project import FILTERS, Project
-from .step import write_step
+from .step import read_step, write_step
 from .unit_dialog import appearance_dialog, apply_theme, unit_dialog
 from .units import colors, wire_scores
 
@@ -74,6 +76,11 @@ class Window(qt.QMainWindow):
         edit_menu = self.menuBar().addMenu("編集")
         self.units_action = edit_menu.addAction("設計単位…", self.edit_units)
         view_menu = self.menuBar().addMenu("表示")
+        inspect_menu = self.menuBar().addMenu("検査")
+        self.inspect_action = inspect_menu.addAction("一致率と領域別偏差…", lambda: self.inspect_model())
+        self.inspect_action.setEnabled(False)
+        self.inspect_file = inspect_menu.addAction("STEPファイルと比較…", self.inspect_step)
+        self.inspect_file.setEnabled(False)
         self.wire_action = view_menu.addAction("設計単位でワイヤーを色分け")
         self.wire_action.setCheckable(True)
         self.wire_action.toggled.connect(self.toggle_wire)
@@ -208,6 +215,8 @@ class Window(qt.QMainWindow):
         self.surface = surface
         self.case_action.setEnabled(True)
         self.project = project
+        self.last_inspection = None
+        self.inspect_file.setEnabled(True)
         for action in (self.units_action, self.wire_action, self.appearance_action):
             action.setEnabled(True)
         with QtCore.QSignalBlocker(self.wire_action):
@@ -576,9 +585,55 @@ class Window(qt.QMainWindow):
         self.draw_axes(self.project.graph.get("axes"))
         self.preview_base()
         self.refresh_wire()
+        self.inspect_action.setEnabled(self.machine_export.isEnabled() if self.project.graph.get("operations")
+                                      else self.save_base_action.isEnabled())
         self.export_action.setEnabled(reference is not None)
         self.undo_action.setEnabled(self.project.cursor > 0)
         self.redo_action.setEnabled(self.project.cursor < len(self.project.commands))
+
+    def inspect_step(self):
+        path, _ = qt.QFileDialog.getOpenFileName(self, "比較するSTEP", "", "STEP (*.step *.stp *.STEP *.STP)")
+        if path:
+            try:
+                shape = read_step(Path(path))
+            except (ValueError, RuntimeError, OSError) as exc:
+                qt.QMessageBox.warning(self, "STEP読込", str(exc))
+                return
+            self.inspect_model(shape, Path(path).name)
+
+    def inspect_model(self, shape=None, label="プロジェクトの再構成形状"):
+        project = self.project
+        vertices = project.surface.mesh.vertices
+        try:
+            if shape is None:
+                shape = project.graph.get("machined")
+            if self.last_inspection is None or self.last_inspection[0] is not shape:
+                progress = qt.QProgressDialog("元STLの頂点から境界面まで測定中…", "中止", 0, len(vertices), self)
+                progress.setWindowModality(QtCore.Qt.WindowModality.ApplicationModal)
+                progress.setMinimumDuration(200)
+                progress.setAutoReset(False)
+
+                def advance(count):
+                    progress.setValue(count)
+                    if progress.wasCanceled():
+                        raise InterruptedError
+
+                try:
+                    distances = boundary_distances(vertices, shape, advance)
+                finally:
+                    progress.close()
+                    progress.deleteLater()
+                self.last_inspection = shape, distances
+            regions, estimated, reason = regions_for(project)
+            accepted, value = show_report(self, self.last_inspection[1], regions, estimated, reason,
+                                          project.inspection_tolerance, label)
+            if accepted and value != project.inspection_tolerance:
+                project.inspection_tolerance = value
+                self.dirty = True
+        except InterruptedError:
+            self.statusBar().showMessage("一致率の測定を中止しました。")
+        except Exception as exc:
+            qt.QMessageBox.warning(self, "一致率の検査", str(exc))
 
     def edit_units(self):
         result = unit_dialog(self, self.project)
