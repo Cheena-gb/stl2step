@@ -13,6 +13,10 @@ class HistogramWidget(qt.QWidget):
         self.setMinimumHeight(140)
         self._data = None
 
+    def clear_data(self):
+        self._data = None
+        self.update()
+
     def set_data(self, distances, tolerance):
         self._data = (*deviation_histogram(distances, tolerance), float(tolerance))
         self.update()

@@ -13,6 +13,8 @@ from .cylinders import detect_cylinders, fit_cylinder
 from .feature_dialog import edit_operations
 from .features import export_features, preview_mesh
 from .inspection import boundary_distances, matched_count, regions_for
+from .local_inspection import radius_deltas, signed_errors
+from .inspection_view import InspectionView
 from .inspection_dialog import HistogramWidget, show_report
 from .mesh import visible_preview_edges
 from .spheres import detect_spheres, fit_sphere
@@ -108,10 +110,14 @@ class Window(qt.QMainWindow):
         self.tabs.addTab(self.view.interactor, "3D編集")
         inspect_tab = qt.QWidget()
         inspect_layout = qt.QVBoxLayout(inspect_tab)
-        self.inspect_view = QtInteractor(inspect_tab)
+        self.inspect_view = InspectionView(inspect_tab)
+        self.inspect_view.sample_requested.connect(self.inspect_circle)
         inspect_layout.addWidget(self.inspect_view.interactor, 3)
         self.inspect_summary = qt.QLabel("「検査」メニューから形状比較を実行してください。")
         inspect_layout.addWidget(self.inspect_summary)
+        self.local_summary = qt.QLabel()
+        self.local_summary.setWordWrap(True)
+        inspect_layout.addWidget(self.local_summary)
         self.histogram = HistogramWidget(inspect_tab)
         inspect_layout.addWidget(self.histogram, 1)
         self.tabs.addTab(inspect_tab, "偏差検査")
@@ -224,7 +230,7 @@ class Window(qt.QMainWindow):
         cells = np.column_stack((np.full(len(mesh.faces), 3), mesh.faces))
         self.poly = pv.PolyData(mesh.vertices, cells)
         self.view.clear()
-        self.inspect_view.clear()
+        self.clear_inspection()
         self.source_actor = self.view.add_mesh(self.poly, show_edges=False, color="lightgray")
         self.surface = surface
         self.case_action.setEnabled(True)
@@ -539,6 +545,8 @@ class Window(qt.QMainWindow):
         self.sync_reference()
 
     def sync_reference(self):
+        if self.inspect_view.samples is not None:
+            self.clear_inspection()
         reference = self.project.reference
         self.refresh()
         self.entities.clear()
@@ -654,6 +662,34 @@ class Window(qt.QMainWindow):
         except Exception as exc:
             qt.QMessageBox.warning(self, "一致率の検査", str(exc))
 
+    def clear_inspection(self):
+        self.inspect_view.clear()
+        self.inspect_view.samples = None
+        self.inspect_view.unsetCursor()
+        self.last_inspection = None
+        self.inspection_snapshot = None
+        self.local_summary.clear()
+        self.inspect_summary.setText("「検査」メニューから形状比較を実行してください。")
+        self.histogram.clear_data()
+
+    def inspect_circle(self, ids):
+        if not len(ids):
+            self.local_summary.setText("円内に見えている元STL頂点がありません。")
+            return
+        shape, distances = self.inspection_snapshot
+        points = self.surface.mesh.vertices[ids]
+        try:
+            signed = signed_errors(shape, points, distances[ids])
+            radii = radius_deltas(shape, points, distances[ids])
+        except (ValueError, RuntimeError) as exc:
+            self.local_summary.setText(str(exc))
+            return
+        summary = (f"{len(ids)}頂点　符号付き最大 {signed.max():+.6g} mm　平均 {signed.mean():+.6g} mm　"
+                   f"RMS {np.sqrt(np.mean(signed**2)):.6g} mm")
+        for radius, delta in radii:
+            summary += f"　R{radius:.5g} の半径差 {delta:+.5g} mm"
+        self.local_summary.setText(summary)
+
     def update_inspection_tab(self, shape, distances, tolerance):
         self.inspect_view.clear()
         points, cells = preview_mesh(shape)
@@ -667,6 +703,11 @@ class Window(qt.QMainWindow):
             heatmap, scalars="deviation_mm", cmap="turbo", show_scalar_bar=True,
             scalar_bar_args={"title": "偏差 (mm)"}, name="deviation-heatmap", pickable=False,
         )
+        heatmap.point_data["source_id"] = np.arange(heatmap.n_points)
+        self.inspection_snapshot = shape, distances
+        self.inspect_view.samples = heatmap
+        self.inspect_view.setCursor(self.inspect_view.probe_cursor)
+        self.local_summary.setText("円を合わせて右クリックすると、円内の頂点を測定します。")
         self.inspect_view.reset_camera()
         self.histogram.set_data(distances, tolerance)
         matched = matched_count(distances, tolerance)
@@ -720,7 +761,8 @@ class Window(qt.QMainWindow):
         if prefs.wire:
             mesh = (self.project.graph.get("base") if self.save_base_action.isEnabled()
                     else self.surface.mesh)
-            edges = mesh.edges_unique
+            edges = (visible_preview_edges(self.surface, self.project.graph.get("groups"))
+                     if mesh is self.surface.mesh else mesh.edges_unique)
             probabilities = wire_scores(mesh.vertices, edges, self.project.graph.get("dimensions"),
                                         self.project.graph.get("unit_rules"), max(mesh.scale * 1e-6, .001))
             wire = pv.PolyData()
