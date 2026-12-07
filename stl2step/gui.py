@@ -10,6 +10,8 @@ from pyvistaqt import QtInteractor
 
 from .cones import detect_cones, fit_cone
 from .cylinders import detect_cylinders, fit_cylinder
+from .fillet_dialog import EdgeDetailDialog
+from .fillets import detect_edge_candidates, shape_edges
 from .feature_dialog import edit_operations
 from .features import export_features, preview_mesh
 from .inspection import boundary_distances, matched_count, regions_for
@@ -24,7 +26,7 @@ from .plane_controls import (base_dialog, choose_cylinders, choose_surfaces,
 from .project import FILTERS, Project
 from .step import read_step, write_step
 from .unit_dialog import appearance_dialog, apply_theme, unit_dialog
-from .units import colors, wire_scores
+from .units import colors, global_probability, inferred, wire_scores
 
 
 class ExportJob(QtCore.QThread):
@@ -60,6 +62,8 @@ class Window(qt.QMainWindow):
         self.case_action.setEnabled(False)
         self.base_action = tools.addAction("凸の基礎形状を組立…", self.edit_base)
         self.save_base_action = tools.addAction("基礎形状をSTEP出力", self.export_base)
+        self.detail_action = tools.addAction("フィレット・面取り…", self.edit_details)
+        self.detail_action.setEnabled(False)
         self.machine_action = tools.addAction("曲面の加工順…", self.edit_machining)
         self.machine_action.setEnabled(False)
         self.machine_export = tools.addAction("加工結果をSTEP出力", self.export_machined)
@@ -610,8 +614,8 @@ class Window(qt.QMainWindow):
         self.draw_axes(self.project.graph.get("axes"))
         self.preview_base()
         self.refresh_wire()
-        self.inspect_action.setEnabled(self.machine_export.isEnabled() if self.project.graph.get("operations")
-                                      else self.save_base_action.isEnabled())
+        has_details = self.project.graph.get("operations") or self.project.graph.get("edge_details")
+        self.inspect_action.setEnabled(self.machine_export.isEnabled() if has_details else self.save_base_action.isEnabled())
         self.export_action.setEnabled(reference is not None)
         self.undo_action.setEnabled(self.project.cursor > 0)
         self.redo_action.setEnabled(self.project.cursor < len(self.project.commands))
@@ -791,6 +795,7 @@ class Window(qt.QMainWindow):
         self.view.remove_actor("base", render=False)
         self.machine_export.setEnabled(False)
         self.machine_action.setEnabled(False)
+        self.detail_action.setEnabled(False)
         self.base_action.setEnabled(self.project.reference is not None and bool(self.project.graph.get("groups")))
         self.save_base_action.setEnabled(False)
         if self.project.graph.get("base_selection") is None:
@@ -803,13 +808,18 @@ class Window(qt.QMainWindow):
             self.view.render()
             return
         self.save_base_action.setEnabled(True)
+        self.detail_action.setEnabled(True)
         self.machine_action.setEnabled(any(self.project.graph.get(key) for key in ("cones", "spheres", "cylinders")))
         if self.project.graph.get("operations") or self.project.graph.get("edge_details"):
             try:
-                shape = self.project.graph.get("detailed").shape
-                points, cells = preview_mesh(shape)
+                built = self.project.graph.get("detailed")
+                points, cells = preview_mesh(built.shape)
                 self.view.add_mesh(pv.PolyData(points, cells), color="lightgreen", opacity=.6,
                                    name="base", pickable=False, reset_camera=False)
+                if built.failed:
+                    errors = " / ".join(f"辺 {r.edge_index}：{r.error}" for r in built.failed)
+                    self.statusBar().showMessage(f"成功した加工のみ表示中。未適用 {errors}")
+                    return
                 self.machine_export.setEnabled(True)
                 self.statusBar().showMessage("加工済みソリッドを表示中")
                 return
@@ -823,6 +833,43 @@ class Window(qt.QMainWindow):
                            pickable=False, reset_camera=False)
         self.save_base_action.setEnabled(True)
         self.statusBar().showMessage(f"基礎形状の体積：{mesh.volume:.6g} mm³")
+
+    def edit_details(self):
+        graph = self.project.graph
+        try:
+            solid = build_solid(graph.get("base"))
+            edges = {edge.index: edge for edge in shape_edges(solid)}
+            index = graph.get("plane_index")
+            available = sorted(set(range(len(index.cells))) - set(self.entity_rows))
+            found = detect_edge_candidates(index, solid, available)
+            saved = graph.get("edge_details")
+            rows = {entry[0]: entry for entry in saved}
+            for c in found:
+                rows.setdefault(c.edge_index, (c.edge_index, c.kind, c.radius, c.distance1,
+                                               c.distance2, c.width, "before"))
+            if not rows:
+                self.statusBar().showMessage("未確定の面片に辺加工の候補がありません。")
+                return
+
+            def preview(edge_id):
+                self.view.remove_actor("detail-edge", render=False)
+                if edge_id in edges:
+                    edge = edges[edge_id]
+                    self.view.add_mesh(pv.Line(edge.start, edge.end), name="detail-edge",
+                                       color="magenta", line_width=5, pickable=False, reset_camera=False)
+
+            unit = graph.get("unit_rules")[0]
+            if unit == "auto":
+                unit = inferred(global_probability(graph.get("dimensions")))
+            dialog = EdgeDetailDialog(self, list(rows.values()), "inch" if unit == "inch" else "mm",
+                                      enabled={e[0] for e in saved}, preview=preview)
+            if dialog.exec():
+                self.project.set_edge_details(dialog.details())
+                self.edited()
+        except (ValueError, RuntimeError) as exc:
+            qt.QMessageBox.warning(self, "辺加工", str(exc))
+        finally:
+            self.view.remove_actor("detail-edge")
 
     def edit_machining(self):
         operations = edit_operations(self, self.project)

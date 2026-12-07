@@ -102,7 +102,8 @@ class Project:
         self.graph.source("edge_details", ())
 
         def build_detailed(base, cylinders, cones, spheres, operations, edge_details):
-            solid = build_solid(base)
+            base_solid = build_solid(base)
+            solid = base_solid
             results = []
             before = [EdgeCandidate(edge_index=e[0], kind=e[1], patches=(),
                                     applied_kind="chamfer" if e[1] == "chamfer" else "g1_fillet",
@@ -119,7 +120,7 @@ class Project:
             if operations:
                 solid = apply_operations(solid, cylinders, cones, spheres, operations)
             if after:
-                built = apply_edge_details(solid, after)
+                built = apply_edge_details(solid, after, base_solid)
                 solid = built.shape
                 results.extend(built.results)
             return EdgeBuildResult(shape=solid, results=results)

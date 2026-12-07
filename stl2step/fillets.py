@@ -292,9 +292,10 @@ def _extract_valid_solid(result):
     return solid
 
 
-def apply_edge_details(shape, candidates):
+def apply_edge_details(shape, candidates, reference_shape=None):
     """Apply G1 fillets and chamfers per edge, recording successes and failures."""
-    base_edges = {e.index: e for e in shape_edges(shape)}
+    reference = shape if reference_shape is None else reference_shape
+    base_edges = {e.index: e for e in shape_edges(reference)}
     current = shape
     results = []
     for item in candidates:
@@ -500,7 +501,7 @@ def _evaluate_sequence(base_solid, cylinders, cones, spheres, operations,
     if operations:
         solid = apply_operations(solid, cylinders, cones, spheres, operations)
     if after_edges:
-        built = apply_edge_details(solid, after_edges)
+        built = apply_edge_details(solid, after_edges, base_solid)
         if built.failed:
             raise ValueError(built.failed[0].error or "後段の辺加工に失敗しました。")
         solid = built.shape
