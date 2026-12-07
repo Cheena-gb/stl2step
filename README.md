@@ -8,12 +8,27 @@ CAD由来のSTLを読み込み、STEPソリッドを作るツールです。「�
 
 ### 初回の準備
 
-64ビット版Python 3.12をインストールします。アプリのコードとサンプルは `work` ブランチにあります。[workブランチ](https://github.com/Cheena-gb/stl2step/tree/work) の「Code」→「Download ZIP」を選び、ZIPを展開してください。
+このアプリは64ビット版Python 3.12.xを使用します。3.13と併用できます。アプリのコードとサンプルは `work` ブランチにあります。[workブランチ](https://github.com/Cheena-gb/stl2step/tree/work) の「Code」→「Download ZIP」を選び、ZIPを展開してください。
 
-展開先で **`pyproject.toml` と4件のSTLが見えるフォルダ** を開き、エクスプローラーのアドレスバーに `powershell` と入力してEnterを押します。次のコマンドを順番に実行します。初回のライブラリ取得にはインターネット接続が必要です。
+展開先で **`pyproject.toml` と4件のSTLが見えるフォルダ** を開き、エクスプローラーのアドレスバーに `powershell` と入力してEnterを押します。次のコマンドは1行ずつ実行します。初回のライブラリ取得にはインターネット接続が必要です。
+
+まず、Python 3.12が未導入ならPowerShellで次を実行します。
 
 ```powershell
-py -3.12 -m venv .venv
+winget install --id Python.Python.3.12 --exact --scope user
+```
+
+続いて、3.12の実行ファイルを直接指定します。次はユーザーごとの標準インストール先です。別の場所にインストールした場合は、その場所の `python.exe` に読み替えてください。
+
+```powershell
+$python312 = "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe"
+& $python312 --version
+```
+
+`Python 3.12.x` と表示されたら、同じPowerShellで仮想環境を作成します。
+
+```powershell
+& $python312 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e .
 ```
 
@@ -25,7 +40,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m stl2step
 ```
 
-「STL → STEP」ウィンドウが開いたら準備完了です。`py -3.12` が見つからない場合は、Python 3.12とWindows用Pythonランチャーがインストールされているか確認してください。
+「STL → STEP」ウィンドウが開いたら準備完了です。
 
 ## 最初の試用：Egoist62下ケースの穴径を調べる
 
