@@ -31,9 +31,10 @@ def primitive(kind, feature):
     return BRepPrimAPI_MakeCylinder(placement, radius, feature.height).Solid()
 
 
-def construct(base, cylinders, cones, spheres, operations):
+def apply_operations(solid, cylinders, cones, spheres, operations):
+    """Apply boolean cut/fuse operations in sequence to an existing valid solid."""
     entities = {"cylinders": cylinders, "cones": cones, "spheres": spheres}
-    solid = build_solid(base)
+    scale = float(np.linalg.norm(np.ptp(measure(solid)[1], axis=0)))
     volume = measure(solid)[0]
     for number, (mode, kind, index) in enumerate(operations, 1):
         tool = primitive(kind, entities[kind][index])
@@ -44,7 +45,7 @@ def construct(base, cylinders, cones, spheres, operations):
         operation.SetArguments(arguments)
         operation.SetTools(tools)
         # Independent fits of matching STL rims differ at float32 precision.
-        operation.SetFuzzyValue(float(np.clip(base.scale * 4e-7, 1e-7, 1e-4)))
+        operation.SetFuzzyValue(float(np.clip(scale * 4e-7, 1e-7, 1e-4)))
         operation.SetNonDestructive(True)
         operation.Build()
         if not operation.IsDone():
@@ -65,6 +66,10 @@ def construct(base, cylinders, cones, spheres, operations):
             raise ValueError(f"加工 {number} で体積が変化しません。位置と加工方法を確認してください。")
         volume = new_volume
     return solid
+
+
+def construct(base, cylinders, cones, spheres, operations):
+    return apply_operations(build_solid(base), cylinders, cones, spheres, operations)
 
 
 def surface_types(shape):

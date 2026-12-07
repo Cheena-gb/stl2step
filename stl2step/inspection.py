@@ -122,3 +122,20 @@ def region_stats(distances, region):
     local = distances[region.vertices]
     excess = np.maximum(0., local-region.allowance)
     return float(excess.mean()), float(np.sqrt(np.mean(local**2))), float(local.max())
+
+
+def deviation_histogram(distances, tolerance, bins=20):
+    """Compute histogram bins and match summary from the same vertex distances."""
+    if validate_tolerance(tolerance) is None:
+        raise ValueError("ヒストグラムの計算には許容誤差が必要です。")
+    values = np.asarray(distances, dtype=float)
+    if not len(values):
+        raise ValueError("偏差データが空です。")
+    low = float(values.min())
+    high = float(values.max())
+    if high <= low:
+        high = low + max(float(tolerance), 1e-6)
+    counts, edges = np.histogram(values, bins=bins, range=(low, high))
+    matched = matched_count(values, tolerance)
+    total = len(values)
+    return counts, edges, matched, total, 100.0 * matched / total

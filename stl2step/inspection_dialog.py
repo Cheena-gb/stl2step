@@ -1,8 +1,48 @@
 """Report accuracy at source vertices, with a live tolerance control."""
-from PySide6 import QtWidgets as qt
+from PySide6 import QtCore, QtGui, QtWidgets as qt
 from PySide6.QtCore import Qt
 
-from .inspection import matched_count, region_stats
+from .inspection import deviation_histogram, matched_count, region_stats
+
+
+class HistogramWidget(qt.QWidget):
+    """Draw vertex-to-boundary deviation distribution and tolerance threshold."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(140)
+        self._data = None
+
+    def set_data(self, distances, tolerance):
+        self._data = (*deviation_histogram(distances, tolerance), float(tolerance))
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QtGui.QPainter(self)
+        painter.fillRect(self.rect(), self.palette().base())
+        if self._data is None:
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "偏差検査を実行するとヒストグラムを表示します")
+            return
+        counts, edges, _matched, _total, _rate, tolerance = self._data
+        rect = self.rect().adjusted(12, 12, -12, -24)
+        if rect.width() <= 0 or rect.height() <= 0 or not len(counts):
+            return
+        peak = max(int(counts.max()), 1)
+        span = max(float(edges[-1] - edges[0]), 1e-12)
+        bar_w = rect.width() / len(counts)
+        for i, count in enumerate(counts):
+            h = rect.height() * int(count) / peak
+            x = rect.left() + i * bar_w
+            y = rect.bottom() - h
+            color = QtGui.QColor("#2b8cbe") if edges[i + 1] <= tolerance else QtGui.QColor("#e34a33")
+            painter.fillRect(QtCore.QRectF(x, y, max(bar_w - 1, 1.0), h), color)
+        if edges[0] <= tolerance <= edges[-1]:
+            tx = rect.left() + rect.width() * (tolerance - edges[0]) / span
+            painter.setPen(QtGui.QPen(QtGui.QColor("#fdae61"), 2, Qt.PenStyle.DashLine))
+            painter.drawLine(QtCore.QLineF(tx, rect.top(), tx, rect.bottom()))
+        painter.setPen(self.palette().text().color())
+        painter.drawText(rect.left(), self.height() - 6, f"{edges[0]:.4g} mm")
+        painter.drawText(rect.right() - 70, self.height() - 6, f"{edges[-1]:.4g} mm")
 
 
 def show_report(parent, distances, regions, estimated, reason, saved, target):

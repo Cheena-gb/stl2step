@@ -16,6 +16,7 @@ from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
 from OCP.Poly import Poly_Triangle, Poly_Triangulation
+from OCP.ShapeFix import ShapeFix_Shape
 from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_SOLID
 from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
@@ -86,8 +87,19 @@ def build_solid(mesh):
     if not BRepCheck_Analyzer(solid).IsValid():
         raise ValueError("三角形から有効なソリッドを構築できません。")
     unify = ShapeUpgrade_UnifySameDomain(solid, True, True, False)
+    unify.SetAngularTolerance(np.deg2rad(0.1))
+    unify.SetLinearTolerance(max(float(mesh.scale) * 1e-6, 1e-10))
     unify.Build()
     merged = unify.Shape()
+    if not merged.IsNull():
+        fix = ShapeFix_Shape(merged)
+        fix.Perform()
+        fixed = fix.Shape()
+        if not fixed.IsNull() and fixed.ShapeType() == TopAbs_SOLID and BRepCheck_Analyzer(fixed).IsValid():
+            return fixed
+    fallback = ShapeUpgrade_UnifySameDomain(solid, True, True, False)
+    fallback.Build()
+    merged = fallback.Shape()
     if not merged.IsNull() and merged.ShapeType() == TopAbs_SOLID and BRepCheck_Analyzer(merged).IsValid():
         return merged
     return solid
@@ -118,7 +130,7 @@ def export_faceted(surface, target: Path, repair=False):
 
     def verify(shape):
         measured, bounds, _ = measure(shape)
-        if (not np.isclose(measured, volume, rtol=1e-6, atol=1e-9)
+        if (not np.isclose(measured, volume, rtol=1e-5, atol=1e-9)
                 or not np.allclose(bounds, mesh.bounds, rtol=0, atol=1e-4)):
             raise ValueError("STEP再読込後の体積または座標範囲がメッシュと一致しません。")
 

@@ -12,8 +12,9 @@ from .cones import detect_cones, fit_cone
 from .cylinders import detect_cylinders, fit_cylinder
 from .feature_dialog import edit_operations
 from .features import export_features, preview_mesh
-from .inspection import boundary_distances, regions_for
-from .inspection_dialog import show_report
+from .inspection import boundary_distances, matched_count, regions_for
+from .inspection_dialog import HistogramWidget, show_report
+from .mesh import visible_preview_edges
 from .spheres import detect_spheres, fit_sphere
 from .faceted import build_solid, export_faceted
 from .plane_controls import (base_dialog, choose_cylinders, choose_surfaces,
@@ -102,8 +103,19 @@ class Window(qt.QMainWindow):
 
         split = qt.QSplitter()
         self.setCentralWidget(split)
-        self.view = QtInteractor(split)
-        split.addWidget(self.view.interactor)
+        self.tabs = qt.QTabWidget()
+        self.view = QtInteractor(self.tabs)
+        self.tabs.addTab(self.view.interactor, "3D編集")
+        inspect_tab = qt.QWidget()
+        inspect_layout = qt.QVBoxLayout(inspect_tab)
+        self.inspect_view = QtInteractor(inspect_tab)
+        inspect_layout.addWidget(self.inspect_view.interactor, 3)
+        self.inspect_summary = qt.QLabel("「検査」メニューから形状比較を実行してください。")
+        inspect_layout.addWidget(self.inspect_summary)
+        self.histogram = HistogramWidget(inspect_tab)
+        inspect_layout.addWidget(self.histogram, 1)
+        self.tabs.addTab(inspect_tab, "偏差検査")
+        split.addWidget(self.tabs)
         panel = qt.QWidget()
         layout = qt.QVBoxLayout(panel)
         self.method = qt.QComboBox()
@@ -187,6 +199,7 @@ class Window(qt.QMainWindow):
                 self.patch_rows[i] = self.patches.count()
                 self.patches.addItem(item)
         self.highlight()
+        self.refresh_source_edges()
 
     def open_stl(self):
         name, _ = qt.QFileDialog.getOpenFileName(self, "STLを開く", "", "STL (*.stl *.STL)")
@@ -211,7 +224,8 @@ class Window(qt.QMainWindow):
         cells = np.column_stack((np.full(len(mesh.faces), 3), mesh.faces))
         self.poly = pv.PolyData(mesh.vertices, cells)
         self.view.clear()
-        self.source_actor = self.view.add_mesh(self.poly, show_edges=True, color="lightgray")
+        self.inspect_view.clear()
+        self.source_actor = self.view.add_mesh(self.poly, show_edges=False, color="lightgray")
         self.surface = surface
         self.case_action.setEnabled(True)
         self.project = project
@@ -371,6 +385,7 @@ class Window(qt.QMainWindow):
     def accept_cylinder_candidates(self, candidates):
         chosen = choose_cylinders(self, candidates, self.preview_axis)
         self.highlight()
+        self.refresh_source_edges()
         if chosen:
             self.project.accept_cylinders(chosen)
             self.edited()
@@ -413,6 +428,7 @@ class Window(qt.QMainWindow):
                     f"テーパー最大誤差 {c.radial_max:.3g} mm")
         chosen = choose_surfaces(self, candidates, self.preview_axis, "確定する円錐候補", label)
         self.highlight()
+        self.refresh_source_edges()
         if chosen:
             self.project.accept_cones(chosen)
             self.edited()
@@ -445,6 +461,7 @@ class Window(qt.QMainWindow):
                     f"最大半径誤差 {s.radial_max:.4g} mm")
         chosen = choose_surfaces(self, candidates, self.preview_sphere, "確定する球面候補", label)
         self.highlight()
+        self.refresh_source_edges()
         if chosen:
             self.project.accept_spheres(chosen)
             self.edited()
@@ -606,7 +623,7 @@ class Window(qt.QMainWindow):
         vertices = project.surface.mesh.vertices
         try:
             if shape is None:
-                shape = project.graph.get("machined")
+                shape = project.graph.get("detailed").shape
             if self.last_inspection is None or self.last_inspection[0] is not shape:
                 progress = qt.QProgressDialog("元STLの頂点から境界面まで測定中…", "中止", 0, len(vertices), self)
                 progress.setWindowModality(QtCore.Qt.WindowModality.ApplicationModal)
@@ -630,10 +647,33 @@ class Window(qt.QMainWindow):
             if accepted and value != project.inspection_tolerance:
                 project.inspection_tolerance = value
                 self.dirty = True
+            tolerance = project.inspection_tolerance if project.inspection_tolerance is not None else estimated
+            self.update_inspection_tab(shape, self.last_inspection[1], tolerance)
         except InterruptedError:
             self.statusBar().showMessage("一致率の測定を中止しました。")
         except Exception as exc:
             qt.QMessageBox.warning(self, "一致率の検査", str(exc))
+
+    def update_inspection_tab(self, shape, distances, tolerance):
+        self.inspect_view.clear()
+        points, cells = preview_mesh(shape)
+        self.inspect_view.add_mesh(
+            pv.PolyData(points, cells), color="white", opacity=0.35, show_edges=True,
+            name="occt-tessellation", pickable=False,
+        )
+        heatmap = self.poly.copy()
+        heatmap.point_data["deviation_mm"] = distances
+        self.inspect_view.add_mesh(
+            heatmap, scalars="deviation_mm", cmap="turbo", show_scalar_bar=True,
+            scalar_bar_args={"title": "偏差 (mm)"}, name="deviation-heatmap", pickable=False,
+        )
+        self.inspect_view.reset_camera()
+        self.histogram.set_data(distances, tolerance)
+        matched = matched_count(distances, tolerance)
+        self.inspect_summary.setText(
+            f"一致率 {100*matched/len(distances):.3f}%（{matched} / {len(distances)} 頂点、許容誤差 {tolerance:.6g} mm、"
+            f"最大偏差 {distances.max():.6g} mm）"
+        )
 
     def edit_units(self):
         result = unit_dialog(self, self.project)
@@ -654,9 +694,24 @@ class Window(qt.QMainWindow):
             apply_theme(self, prefs.theme)
             self.refresh_wire()
 
+    def refresh_source_edges(self):
+        if self.surface is None or self.project is None:
+            return
+        self.view.remove_actor("source-edges", render=False)
+        if self.project.appearance.wire:
+            return
+        edges = visible_preview_edges(self.surface, self.project.graph.get("groups"))
+        if len(edges):
+            wire = pv.PolyData()
+            wire.points = self.surface.mesh.vertices
+            wire.lines = np.column_stack((np.full(len(edges), 2), edges)).ravel()
+            self.view.add_mesh(wire, name="source-edges", color="black", line_width=1,
+                               lighting=False, pickable=False, reset_camera=False)
+
     def refresh_wire(self):
         prefs = self.project.appearance
-        self.source_actor.prop.show_edges = not prefs.wire
+        self.source_actor.prop.show_edges = False
+        self.refresh_source_edges()
         self.view.remove_actor("unit-wire", render=False)
         base_actor = self.view.renderer.actors.get("base")
         if base_actor is not None:
@@ -707,9 +762,9 @@ class Window(qt.QMainWindow):
             return
         self.save_base_action.setEnabled(True)
         self.machine_action.setEnabled(any(self.project.graph.get(key) for key in ("cones", "spheres", "cylinders")))
-        if self.project.graph.get("operations"):
+        if self.project.graph.get("operations") or self.project.graph.get("edge_details"):
             try:
-                shape = self.project.graph.get("machined")
+                shape = self.project.graph.get("detailed").shape
                 points, cells = preview_mesh(shape)
                 self.view.add_mesh(pv.PolyData(points, cells), color="lightgreen", opacity=.6,
                                    name="base", pickable=False, reset_camera=False)
@@ -740,7 +795,7 @@ class Window(qt.QMainWindow):
                 path = Path(filename)
                 if path.suffix.lower() not in {".step", ".stp"}:
                     raise ValueError("保存先には.stepまたは.stpを指定してください。")
-                export_features(self.project.graph.get("machined"), path)
+                export_features(self.project.graph.get("detailed").shape, path)
                 self.statusBar().showMessage(f"曲面を確認して {path.name} を保存しました。")
             except Exception as exc:
                 qt.QMessageBox.warning(self, "加工結果の出力", str(exc))

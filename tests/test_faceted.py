@@ -54,3 +54,19 @@ class FacetedExport(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "verification failed"):
                 write_step(build_solid(box), path, verify=reject)
             self.assertEqual(path.read_bytes(), b"previous")
+
+    def test_unify_float32_jittered_coplanar_facets(self):
+        # Subdivide a box and apply float32-scale Z jitter (~1e-5 mm) on top vertices.
+        box = trimesh.creation.box(extents=(20, 20, 10)).subdivide().subdivide()
+        vertices = box.vertices.copy()
+        top = vertices[:, 2] > 4.99
+        vertices[top, 2] += np.linspace(-1e-5, 1e-5, np.count_nonzero(top))
+        mesh = trimesh.Trimesh(vertices=vertices, faces=box.faces, process=False)
+        solid = build_solid(mesh)
+        with TemporaryDirectory() as directory:
+            out = Path(directory) / "unified.step"
+            (volume, _, faces), _ = export_faceted(
+                type("Surf", (), {"mesh": mesh})(), out, repair=False
+            )
+            self.assertEqual(faces, 6)
+            self.assertAlmostEqual(volume, 4000.0, delta=1e-2)

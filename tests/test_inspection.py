@@ -8,8 +8,8 @@ from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
 from OCP.gp import gp_Pnt
 
 from stl2step.cylinders import fit_cylinder
-from stl2step.inspection import (boundary_distances, matched_count, regions_for,
-                                 region_stats, validate_tolerance)
+from stl2step.inspection import (boundary_distances, deviation_histogram, matched_count,
+                                 regions_for, region_stats, validate_tolerance)
 from stl2step.project import Project
 from stl2step.step import read_step
 
@@ -81,3 +81,29 @@ class SurfaceInspection(unittest.TestCase):
         self.assertEqual(len(regions), 5)
         self.assertLess(distances.max(), .00001)
         self.assertEqual(matched_count(distances, estimated), len(distances))
+
+    def test_deviation_histogram_and_widget_consistency(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6 import QtWidgets as qt
+        from stl2step.inspection_dialog import HistogramWidget
+
+        mesh = trimesh.creation.box((2, 4, 6))
+        shifted = BRepPrimAPI_MakeBox(gp_Pnt(-1, -2, -3), 1.75, 4, 6).Solid()
+        distances = boundary_distances(mesh.vertices, shifted)
+        counts, edges, matched, total, rate = deviation_histogram(distances, tolerance=0.1, bins=10)
+        self.assertEqual(total, 8)
+        self.assertEqual(matched, 4)
+        self.assertEqual(matched, matched_count(distances, 0.1))
+        self.assertAlmostEqual(rate, 50.0, places=6)
+        self.assertEqual(int(counts.sum()), total)
+        self.assertTrue(np.all(distances[mesh.vertices[:, 0] > 0] > 0.24))
+        self.assertTrue(np.all(distances[mesh.vertices[:, 0] < 0] < 1e-6))
+
+        app = qt.QApplication.instance() or qt.QApplication([])
+        widget = HistogramWidget()
+        widget.set_data(distances, 0.1)
+        widget.resize(320, 160)
+        pixmap = widget.grab()
+        self.assertFalse(pixmap.isNull())
+        widget.close()

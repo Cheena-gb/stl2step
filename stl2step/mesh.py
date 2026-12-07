@@ -67,3 +67,23 @@ def read_surface(path: Path | BinaryIO, unit: str) -> Surface:
     totals = np.bincount(ids, weights=areas)
     order = np.argsort(-totals, kind="stable")
     return Surface(mesh, np.argsort(order)[ids], totals[order])
+
+
+def visible_preview_edges(surface: Surface, groups=()):
+    """Return unique mesh edges excluding shared edges inside a patch or confirmed group."""
+    mesh = surface.mesh
+    edges = mesh.edges_unique
+    if not len(edges):
+        return edges
+    region = np.arange(len(surface.areas), dtype=int)
+    for group_idx, group in enumerate(groups, 1):
+        for patch in group:
+            region[patch] = -group_idx
+    edge_ids = mesh.faces_unique_edges.ravel()
+    tri_regions = np.repeat(region[surface.patch_ids], 3)
+    counts = np.bincount(edge_ids, minlength=len(edges))
+    min_reg = np.full(len(edges), len(surface.areas) + 1, dtype=int)
+    max_reg = np.full(len(edges), -len(groups) - 2, dtype=int)
+    np.minimum.at(min_reg, edge_ids, tri_regions)
+    np.maximum.at(max_reg, edge_ids, tri_regions)
+    return edges[~((counts == 2) & (min_reg == max_reg))]

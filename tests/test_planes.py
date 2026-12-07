@@ -8,6 +8,7 @@ import trimesh
 
 from stl2step.base import automatic_selection
 from stl2step.faceted import build_solid, measure
+from stl2step.mesh import read_surface, visible_preview_edges
 from stl2step.project import Project, V1_NODES
 from stl2step.step import write_step
 
@@ -130,10 +131,52 @@ class PlanarWorkbench(unittest.TestCase):
         p.save(target)
         doc = json.loads(target.read_text())
         doc["schema_version"] = 2
-        for node in ("cylinders", "cylinder_groups", "cones", "cone_settings", "cone_regions", "spheres", "sphere_groups", "machined", "operations", "dimensions", "unit_rules"):
+        for node in ("cylinders", "cylinder_groups", "cones", "cone_settings", "cone_regions", "spheres", "sphere_groups", "machined", "operations", "dimensions", "unit_rules", "edge_details", "detailed"):
             del doc["nodes"][node]
         target.write_text(json.dumps(doc))
         loaded = Project.open(target)
         self.assertEqual(loaded.reference, 0)
         loaded.seek(2)
         self.assertEqual(loaded.graph.get("rotation"), 20)
+
+    def test_preview_edges_hide_unified_interior_and_preserve_holes(self):
+        # Two triangles forming a quad with a slight fold so read_surface splits them into 2 patches.
+        quad = trimesh.Trimesh(
+            vertices=[[0, 0, 0], [10, 0, 0], [10, 10, 0.05], [0, 10, 0]],
+            faces=[[0, 1, 2], [0, 2, 3]],
+            process=False,
+        )
+        quad.export(self.source)
+        p = Project(self.source, "mm")
+        self.assertEqual(len(p.surface.areas), 2)
+        self.assertEqual(len(visible_preview_edges(p.surface, p.graph.get("groups"))), 5)
+
+        p.accept_planes([[0, 1]])
+        edges_unified = visible_preview_edges(p.surface, p.graph.get("groups"))
+        self.assertEqual(len(edges_unified), 4)
+        self.assertEqual(len(p.surface.mesh.faces), 2)
+
+        # Undo restores the diagonal; Redo + Save/Open hides it again.
+        p.seek(p.cursor - 1)
+        self.assertEqual(len(visible_preview_edges(p.surface, p.graph.get("groups"))), 5)
+        p.seek(p.cursor + 1)
+        target = self.root / "unified.json"
+        p.save(target)
+        reopened = Project.open(target)
+        self.assertEqual(len(visible_preview_edges(reopened.surface, reopened.graph.get("groups"))), 4)
+
+        # Coplanar top face around a hole: internal diagonals hidden, hole rim edges visible.
+        from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+        from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+        from stl2step.features import preview_mesh
+        plate = BRepPrimAPI_MakeBox(gp_Pnt(-10, -10, 0), 20, 20, 4).Solid()
+        hole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), 3, 4).Solid()
+        pts, cells = preview_mesh(BRepAlgoAPI_Cut(plate, hole).Shape())
+        plate_stl = self.root / "hole_plate.stl"
+        trimesh.Trimesh(pts, cells[:, 1:]).export(plate_stl)
+        surf = read_surface(plate_stl, "mm")
+        edges = visible_preview_edges(surf, ())
+        verts = surf.mesh.vertices[np.unique(edges)]
+        top_rim = verts[(verts[:, 2] > 3.99) & (np.hypot(verts[:, 0], verts[:, 1]) < 3.1)]
+        self.assertGreater(len(top_rim), 8)

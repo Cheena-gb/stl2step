@@ -13,7 +13,9 @@ from .base import reconstruct_base
 from .box import reconstruct_box
 from .cones import ConeSettings, fit_cone
 from .cylinders import fit_cylinder
-from .features import construct
+from .faceted import build_solid
+from .features import apply_operations, construct
+from .fillets import EdgeBuildResult, EdgeCandidate, apply_edge_details
 from .spheres import fit_sphere
 from .graph import ModelGraph
 from .inspection import validate_tolerance
@@ -97,6 +99,34 @@ class Project:
                            lambda groups: [self._sphere(group) for group in groups])
         self.graph.source("operations", ())
         self.graph.derived("machined", ("base", "cylinders", "cones", "spheres", "operations"), construct)
+        self.graph.source("edge_details", ())
+
+        def build_detailed(base, cylinders, cones, spheres, operations, edge_details):
+            solid = build_solid(base)
+            results = []
+            before = [EdgeCandidate(edge_index=e[0], kind=e[1], patches=(),
+                                    applied_kind="chamfer" if e[1] == "chamfer" else "g1_fillet",
+                                    radius=e[2], distance1=e[3], distance2=e[4], width=e[5])
+                      for e in edge_details if e[6] == "before"]
+            after = [EdgeCandidate(edge_index=e[0], kind=e[1], patches=(),
+                                   applied_kind="chamfer" if e[1] == "chamfer" else "g1_fillet",
+                                   radius=e[2], distance1=e[3], distance2=e[4], width=e[5])
+                     for e in edge_details if e[6] == "after"]
+            if before:
+                built = apply_edge_details(solid, before)
+                solid = built.shape
+                results.extend(built.results)
+            if operations:
+                solid = apply_operations(solid, cylinders, cones, spheres, operations)
+            if after:
+                built = apply_edge_details(solid, after)
+                solid = built.shape
+                results.extend(built.results)
+            return EdgeBuildResult(shape=solid, results=results)
+
+        self.graph.derived("detailed",
+                           ("base", "cylinders", "cones", "spheres", "operations", "edge_details"),
+                           build_detailed)
         self.commands = []
         self.cursor = 0
         self.history_limit = 0
@@ -154,6 +184,9 @@ class Project:
     def set_operations(self, operations):
         self._record("operations", [list(op) for op in operations])
 
+    def set_edge_details(self, details):
+        self._record("edge_details", [list(d) for d in details])
+
     def set_units(self, mode, overrides):
         self._record("unit_rules", [mode, [list(pair) for pair in overrides]])
 
@@ -176,7 +209,7 @@ class Project:
 
     def _state(self):
         return {k: self.graph.get(k) for k in ("reference_triangle", "groups", "rotation", "settings", "base_selection", "cylinder_groups",
-                                              "cone_settings", "cone_regions", "sphere_groups", "operations", "unit_rules")}
+                                              "cone_settings", "cone_regions", "sphere_groups", "operations", "edge_details", "unit_rules")}
 
     def _install(self, state):
         for key, value in state.items():
@@ -211,6 +244,22 @@ class Project:
             state[node] = (percentage, tuple(selected.items()))
         elif node == "unit_rules":
             state[node] = validate_rules(value, size)
+        elif node == "edge_details" and isinstance(value, list):
+            parsed = []
+            for entry in value:
+                if not isinstance(entry, (list, tuple)) or len(entry) != 7:
+                    raise ValueError("辺細部の指定が無効です。")
+                idx, kind, radius, d1, d2, width, order = entry
+                if (type(idx) is not int or idx < 0 or kind not in ("fillet", "chamfer", "g2", "unknown")
+                        or order not in ("before", "after")):
+                    raise ValueError("辺細部の種別または順序が無効です。")
+                nums = []
+                for num in (radius, d1, d2, width):
+                    if num is not None and (type(num) not in (int, float) or not math.isfinite(num) or num <= 0):
+                        raise ValueError("辺細部の寸法には正の有限値を指定してください。")
+                    nums.append(None if num is None else float(num))
+                parsed.append((idx, kind, *nums, order))
+            state[node] = tuple(parsed)
         elif node == "operations" and isinstance(value, list):
             sources = {"spheres": "sphere_groups", "cones": "cone_regions", "cylinders": "cylinder_groups"}
             ops = []
@@ -259,7 +308,7 @@ class Project:
     def _initial_state():
         return {"reference_triangle": None, "rotation": 0.0, "groups": (), "settings": DEFAULT_SETTINGS, "base_selection": None, "cylinder_groups": (),
                 "cone_settings": ConeSettings(), "cone_regions": (), "sphere_groups": (), "operations": (),
-                "unit_rules": ("auto", ())}
+                "edge_details": (), "unit_rules": ("auto", ())}
 
     def seek(self, cursor):
         if type(cursor) is not int or not 0 <= cursor <= len(self.commands):
@@ -316,6 +365,8 @@ class Project:
             ops.append({"node": "base_selection", "value": state["base_selection"]})
         if state["operations"]:
             ops.append({"node": "operations", "value": state["operations"]})
+        if state["edge_details"]:
+            ops.append({"node": "edge_details", "value": state["edge_details"]})
         return ops
 
     def save(self, path):
@@ -325,7 +376,7 @@ class Project:
         if hashlib.sha256(self.source.read_bytes()).hexdigest() != self.digest:
             raise ValueError("作業中に参照STLが変更されました。")
         doc = {
-            "schema_version": 6,
+            "schema_version": 7,
             "source": {"path": Path(os.path.relpath(self.source, path.parent)).as_posix(),
                        "sha256": self.digest, "unit": self.unit},
             "nodes": self.graph.dependencies,
@@ -347,7 +398,7 @@ class Project:
         path = Path(path)
         doc = json.loads(path.read_text(encoding="utf-8"))
         try:
-            if type(doc["schema_version"]) is not int or doc["schema_version"] not in (1, 2, 3, 4, 5, 6):
+            if type(doc["schema_version"]) is not int or doc["schema_version"] not in (1, 2, 3, 4, 5, 6, 7):
                 raise ValueError("未対応のプロジェクト形式です。")
             source = doc["source"]
             relative = source["path"]
@@ -358,6 +409,9 @@ class Project:
                 raise ValueError("参照STLのSHA-256が無効です。")
             project = cls(path.parent / relative, source["unit"], digest)
             nodes = {k: list(v) for k, v in project.graph.dependencies.items()}
+            if doc["schema_version"] < 7:
+                for node in ("edge_details", "detailed"):
+                    nodes.pop(node)
             if doc["schema_version"] < 6:
                 for node in ("dimensions", "unit_rules"):
                     nodes.pop(node)
@@ -376,6 +430,8 @@ class Project:
                 raise ValueError("ノード間の依存参照が無効です。")
 
             def apply_command(state, cmd):
+                if doc["schema_version"] < 7 and cmd["node"] == "edge_details":
+                    raise ValueError("旧形式に辺細部の指定が含まれています。")
                 if doc["schema_version"] < 6 and cmd["node"] == "unit_rules":
                     raise ValueError("旧形式に設計単位の指定が含まれています。")
                 if doc["schema_version"] < 5 and cmd["node"] in ("add_spheres", "operations"):
