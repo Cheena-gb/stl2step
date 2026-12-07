@@ -9,6 +9,9 @@ from pyvistaqt import QtInteractor
 
 from .cones import detect_cones, fit_cone
 from .cylinders import detect_cylinders, fit_cylinder
+from .feature_dialog import edit_operations
+from .features import export_features, preview_mesh
+from .spheres import detect_spheres, fit_sphere
 from .faceted import build_solid, export_faceted
 from .plane_controls import (base_dialog, choose_cylinders, choose_surfaces,
                              cone_settings_dialog, settings_dialog)
@@ -49,6 +52,10 @@ class Window(qt.QMainWindow):
         self.case_action.setEnabled(False)
         self.base_action = tools.addAction("凸の基礎形状を組立…", self.edit_base)
         self.save_base_action = tools.addAction("基礎形状をSTEP出力", self.export_base)
+        self.machine_action = tools.addAction("曲面の加工順…", self.edit_machining)
+        self.machine_action.setEnabled(False)
+        self.machine_export = tools.addAction("加工結果をSTEP出力", self.export_machined)
+        self.machine_export.setEnabled(False)
         self.base_action.setEnabled(False)
         self.save_base_action.setEnabled(False)
         self.reference_action = tools.addAction("基準面に指定", self.set_reference)
@@ -101,13 +108,14 @@ class Window(qt.QMainWindow):
             ("許容値・基礎平面…", self.configure_planes), ("選択から許容値を取得", self.use_tolerance),
             ("選択から円筒を測定", self.fit_selection), ("円筒候補を探す…", self.find_cylinders),
             ("選択から円錐を測定", self.fit_selected_cone), ("円錐候補を探す…", self.find_cones),
+            ("選択から球面を測定", self.fit_selected_sphere), ("球面候補を探す…", self.find_spheres),
         ]):
             button = qt.QPushButton(text)
             button.clicked.connect(handler)
             commands.addWidget(button, 1 + k // 2, k % 2)
         self.fit_info = qt.QLabel()
         self.fit_info.setWordWrap(True)
-        commands.addWidget(self.fit_info, 5, 0, 1, 2)
+        commands.addWidget(self.fit_info, 6, 0, 1, 2)
         layout.addWidget(self.plane_tools)
         self.plane_tools.setEnabled(False)
         lists = qt.QHBoxLayout()
@@ -150,6 +158,7 @@ class Window(qt.QMainWindow):
         used = {i for group in self.project.graph.get("groups") for i in group}
         used.update(p for g in self.project.graph.get("cylinder_groups") for p in g)
         used.update(p for group, _ in self.project.graph.get("cone_regions") for p in group)
+        used.update(p for group in self.project.graph.get("sphere_groups") for p in group)
         self.patch_rows = {}
         for i in self.surface.visible(mode, self.threshold.value()):
             if i not in used:
@@ -296,7 +305,11 @@ class Window(qt.QMainWindow):
             self.reference_action.setEnabled(c_index is None)
             if c_index is not None:
                 kind = item.data(QtCore.Qt.ItemDataRole.UserRole + 2) or "cylinders"
-                self.preview_axis(self.project.graph.get(kind)[c_index])
+                feature = self.project.graph.get(kind)[c_index]
+                if kind == "spheres":
+                    self.preview_sphere(feature)
+                else:
+                    self.preview_axis(feature)
 
     def set_reference(self):
         ids = self.selected_ids()
@@ -375,6 +388,38 @@ class Window(qt.QMainWindow):
         self.highlight()
         if chosen:
             self.project.accept_cones(chosen)
+            self.edited()
+
+    def fit_selected_sphere(self):
+        try:
+            candidate = fit_sphere(self.project.graph.get("plane_index"), self.selected_ids())
+        except ValueError as exc:
+            self.statusBar().showMessage(str(exc))
+            return
+        self.review_spheres([candidate])
+
+    def find_spheres(self):
+        available = [i for i in range(len(self.surface.areas)) if i not in self.entity_rows]
+        candidates = detect_spheres(self.project.graph.get("plane_index"), available)
+        if candidates:
+            self.review_spheres(candidates)
+        else:
+            self.statusBar().showMessage("条件を満たす球面候補はありません。")
+
+    def preview_sphere(self, sphere):
+        self.show_cells(sphere.patches)
+        overlay = pv.Sphere(radius=sphere.radius, center=sphere.centre, theta_resolution=16, phi_resolution=12)
+        self.view.add_mesh(overlay, name="cylinder-axis", style="wireframe", opacity=.35,
+                           color="deepskyblue", pickable=False, reset_camera=False)
+
+    def review_spheres(self, candidates):
+        def label(s):
+            return (f"面片 {s.patches[0]+1} 他 | R {s.radius:.5g} mm | 中心 {s.centre.round(4)} | "
+                    f"最大半径誤差 {s.radial_max:.4g} mm")
+        chosen = choose_surfaces(self, candidates, self.preview_sphere, "確定する球面候補", label)
+        self.highlight()
+        if chosen:
+            self.project.accept_spheres(chosen)
             self.edited()
 
     def configure_planes(self):
@@ -501,6 +546,15 @@ class Window(qt.QMainWindow):
             for patch in c.patches:
                 self.entity_rows[patch] = self.entities.count()
             self.entities.addItem(item)
+        for i, sphere in enumerate(self.project.graph.get("spheres")):
+            item = qt.QListWidgetItem(f"球面 R {sphere.radius:.5g} mm")
+            item.setToolTip(f"中心 {sphere.centre.round(5)} mm、半径RMS {sphere.radial_rms:.5g} mm")
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, list(sphere.patches))
+            item.setData(QtCore.Qt.ItemDataRole.UserRole + 1, i)
+            item.setData(QtCore.Qt.ItemDataRole.UserRole + 2, "spheres")
+            for patch in sphere.patches:
+                self.entity_rows[patch] = self.entities.count()
+            self.entities.addItem(item)
         self.draw_axes(self.project.graph.get("axes"))
         self.preview_base()
         self.export_action.setEnabled(reference is not None)
@@ -518,6 +572,8 @@ class Window(qt.QMainWindow):
 
     def preview_base(self):
         self.view.remove_actor("base", render=False)
+        self.machine_export.setEnabled(False)
+        self.machine_action.setEnabled(False)
         self.base_action.setEnabled(self.project.reference is not None and bool(self.project.graph.get("groups")))
         self.save_base_action.setEnabled(False)
         if self.project.graph.get("base_selection") is None:
@@ -529,12 +585,45 @@ class Window(qt.QMainWindow):
             self.statusBar().showMessage(str(exc))
             self.view.render()
             return
+        self.save_base_action.setEnabled(True)
+        self.machine_action.setEnabled(any(self.project.graph.get(key) for key in ("cones", "spheres", "cylinders")))
+        if self.project.graph.get("operations"):
+            try:
+                shape = self.project.graph.get("machined")
+                points, cells = preview_mesh(shape)
+                self.view.add_mesh(pv.PolyData(points, cells), color="lightgreen", opacity=.6,
+                                   name="base", pickable=False, reset_camera=False)
+                self.machine_export.setEnabled(True)
+                self.statusBar().showMessage("加工済みソリッドを表示中")
+                return
+            except Exception as exc:
+                self.statusBar().showMessage(f"加工結果を表示できません：{exc}")
+                self.view.render()
+                return
         cells = np.column_stack((np.full(len(mesh.faces), 3), mesh.faces))
         poly = pv.PolyData(mesh.vertices, cells)
         self.view.add_mesh(poly, color="lightgreen", opacity=0.45, show_edges=True, name="base",
                            pickable=False, reset_camera=False)
         self.save_base_action.setEnabled(True)
         self.statusBar().showMessage(f"基礎形状の体積：{mesh.volume:.6g} mm³")
+
+    def edit_machining(self):
+        operations = edit_operations(self, self.project)
+        if operations is not None:
+            self.project.set_operations(operations)
+            self.edited()
+
+    def export_machined(self):
+        filename, _ = qt.QFileDialog.getSaveFileName(self, "加工結果を保存", "", "STEP (*.step *.stp)")
+        if filename:
+            try:
+                path = Path(filename)
+                if path.suffix.lower() not in {".step", ".stp"}:
+                    raise ValueError("保存先には.stepまたは.stpを指定してください。")
+                export_features(self.project.graph.get("machined"), path)
+                self.statusBar().showMessage(f"曲面を確認して {path.name} を保存しました。")
+            except Exception as exc:
+                qt.QMessageBox.warning(self, "加工結果の出力", str(exc))
 
     def export_base(self):
         filename, _ = qt.QFileDialog.getSaveFileName(self, "基礎形状を保存", "", "STEP (*.step *.stp)")

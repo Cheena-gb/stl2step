@@ -94,7 +94,7 @@ class CountersinkTest(unittest.TestCase):
         self.assertEqual(len(loaded.graph.get("cones")), 1)
         doc = json.loads(target.read_text())
         doc.update(schema_version=3, commands=[], cursor=0)
-        for key in ("cone_settings", "cone_regions", "cones"):
+        for key in ("cone_settings", "cone_regions", "cones", "sphere_groups", "spheres", "operations", "machined"):
             del doc["nodes"][key]
         target.write_text(json.dumps(doc))
         self.assertFalse(Project.open(target).graph.get("cones"))

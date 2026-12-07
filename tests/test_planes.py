@@ -130,7 +130,7 @@ class PlanarWorkbench(unittest.TestCase):
         p.save(target)
         doc = json.loads(target.read_text())
         doc["schema_version"] = 2
-        for node in ("cylinders", "cylinder_groups", "cones", "cone_settings", "cone_regions"):
+        for node in ("cylinders", "cylinder_groups", "cones", "cone_settings", "cone_regions", "spheres", "sphere_groups", "machined", "operations"):
             del doc["nodes"][node]
         target.write_text(json.dumps(doc))
         loaded = Project.open(target)

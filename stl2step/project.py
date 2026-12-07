@@ -13,6 +13,8 @@ from .base import reconstruct_base
 from .box import reconstruct_box
 from .cones import ConeSettings, fit_cone
 from .cylinders import fit_cylinder
+from .features import construct
+from .spheres import fit_sphere
 from .graph import ModelGraph
 from .mesh import read_surface
 from .planes import PlaneIndex, base_candidates
@@ -80,6 +82,13 @@ class Project:
             lambda patches, settings: fit_cone(self.graph.get("plane_index"), patches, settings))
         self.graph.derived("cones", ("cone_regions",),
                            lambda regions: [self._cone(*region) for region in regions])
+        self.graph.source("sphere_groups", ())
+        self._sphere = lru_cache(maxsize=256)(
+            lambda patches: fit_sphere(self.graph.get("plane_index"), patches))
+        self.graph.derived("spheres", ("sphere_groups",),
+                           lambda groups: [self._sphere(group) for group in groups])
+        self.graph.source("operations", ())
+        self.graph.derived("machined", ("base", "cylinders", "cones", "spheres", "operations"), construct)
         self.commands = []
         self.cursor = 0
         self.history_limit = 0
@@ -129,6 +138,14 @@ class Project:
                 {"triangles": [int(cells[p][0]) for p in c.patches], "settings": asdict(c.settings)}
                 for c in candidates])
 
+    def accept_spheres(self, spheres):
+        if spheres:
+            cells = self.graph.get("plane_index").cells
+            self._record("add_spheres", [[int(cells[p][0]) for p in s.patches] for s in spheres])
+
+    def set_operations(self, operations):
+        self._record("operations", [list(op) for op in operations])
+
     def set_base(self, percentage, entries):
         self._record("base_selection", [percentage, entries])
 
@@ -148,7 +165,7 @@ class Project:
 
     def _state(self):
         return {k: self.graph.get(k) for k in ("reference_triangle", "groups", "rotation", "settings", "base_selection", "cylinder_groups",
-                                              "cone_settings", "cone_regions")}
+                                              "cone_settings", "cone_regions", "sphere_groups", "operations")}
 
     def _install(self, state):
         for key, value in state.items():
@@ -181,12 +198,22 @@ class Project:
                     raise ValueError("基礎平面の参照または移動量が無効です。")
                 selected[index] = offset
             state[node] = (percentage, tuple(selected.items()))
+        elif node == "operations" and isinstance(value, list):
+            sources = {"spheres": "sphere_groups", "cones": "cone_regions", "cylinders": "cylinder_groups"}
+            ops = []
+            for mode, kind, index in value:
+                if (mode not in ("cut", "fuse") or kind not in sources or type(index) is not int
+                        or not 0 <= index < len(state[sources[kind]])):
+                    raise ValueError("加工方法または参照する曲面が無効です。")
+                ops.append((mode, kind, index))
+            state[node] = tuple(ops)
         elif node == "cone_settings":
             state[node] = ConeSettings(**value)
-        elif node in {"add_planes", "add_cylinders", "add_cones"} and isinstance(value, list) and value:
-            key = {"add_planes": "groups", "add_cylinders": "cylinder_groups", "add_cones": "cone_regions"}[node]
+        elif node in {"add_planes", "add_cylinders", "add_cones", "add_spheres"} and isinstance(value, list) and value:
+            key = {"add_planes": "groups", "add_cylinders": "cylinder_groups", "add_cones": "cone_regions",
+                   "add_spheres": "sphere_groups"}[node]
             groups = list(state[key])
-            used = {patch for g in state["groups"] + state["cylinder_groups"] for patch in g}
+            used = {patch for g in state["groups"] + state["cylinder_groups"] + state["sphere_groups"] for patch in g}
             used.update(p for patches, _ in state["cone_regions"] for p in patches)
             for entry in value:
                 triangles = entry["triangles"] if node == "add_cones" else entry
@@ -201,6 +228,8 @@ class Project:
                         raise ValueError("面片が複数の確定面に含まれています。")
                     group.append(patch)
                     used.add(patch)
+                if node == "add_spheres":
+                    self._sphere(tuple(group))
                 if node == "add_cylinders":
                     self._cylinder(tuple(group))
                 if node == "add_cones":
@@ -216,7 +245,7 @@ class Project:
     @staticmethod
     def _initial_state():
         return {"reference_triangle": None, "rotation": 0.0, "groups": (), "settings": DEFAULT_SETTINGS, "base_selection": None, "cylinder_groups": (),
-                "cone_settings": ConeSettings(), "cone_regions": ()}
+                "cone_settings": ConeSettings(), "cone_regions": (), "sphere_groups": (), "operations": ()}
 
     def seek(self, cursor):
         if type(cursor) is not int or not 0 <= cursor <= len(self.commands):
@@ -256,7 +285,8 @@ class Project:
         for key in ("reference_triangle", "rotation", "settings"):
             if state[key] != self._initial_state()[key]:
                 ops.append({"node": key, "value": state[key]})
-        for key, node in (("groups", "add_planes"), ("cylinder_groups", "add_cylinders")):
+        for key, node in (("groups", "add_planes"), ("cylinder_groups", "add_cylinders"),
+                          ("sphere_groups", "add_spheres")):
             if state[key]:
                 cells = self.graph.get("plane_index").cells
                 ids = [[int(cells[p][0]) for p in group] for group in state[key]]
@@ -270,6 +300,8 @@ class Project:
                 for patches, settings in state["cone_regions"]]})
         if state["base_selection"] is not None:
             ops.append({"node": "base_selection", "value": state["base_selection"]})
+        if state["operations"]:
+            ops.append({"node": "operations", "value": state["operations"]})
         return ops
 
     def save(self, path):
@@ -279,7 +311,7 @@ class Project:
         if hashlib.sha256(self.source.read_bytes()).hexdigest() != self.digest:
             raise ValueError("作業中に参照STLが変更されました。")
         doc = {
-            "schema_version": 4,
+            "schema_version": 5,
             "source": {"path": Path(os.path.relpath(self.source, path.parent)).as_posix(),
                        "sha256": self.digest, "unit": self.unit},
             "nodes": self.graph.dependencies,
@@ -300,7 +332,7 @@ class Project:
         path = Path(path)
         doc = json.loads(path.read_text(encoding="utf-8"))
         try:
-            if type(doc["schema_version"]) is not int or doc["schema_version"] not in (1, 2, 3, 4):
+            if type(doc["schema_version"]) is not int or doc["schema_version"] not in (1, 2, 3, 4, 5):
                 raise ValueError("未対応のプロジェクト形式です。")
             source = doc["source"]
             relative = source["path"]
@@ -311,6 +343,9 @@ class Project:
                 raise ValueError("参照STLのSHA-256が無効です。")
             project = cls(path.parent / relative, source["unit"], digest)
             nodes = {k: list(v) for k, v in project.graph.dependencies.items()}
+            if doc["schema_version"] < 5:
+                for node in ("sphere_groups", "spheres", "operations", "machined"):
+                    nodes.pop(node)
             if doc["schema_version"] < 4:
                 for node in ("cone_regions", "cone_settings", "cones"):
                     nodes.pop(node)
@@ -330,12 +365,16 @@ class Project:
                 if not isinstance(baseline, list):
                     raise ValueError("履歴の開始状態が無効です。")
                 for cmd in baseline:
+                    if doc["schema_version"] < 5 and cmd["node"] in ("add_spheres", "operations"):
+                        raise ValueError("旧形式に球面または加工操作が含まれています。")
                     if doc["schema_version"] < 4 and cmd["node"] in ("add_cones", "cone_settings"):
                         raise ValueError("旧形式に円錐操作が含まれています。")
                     project._apply(state, cmd)
                 project.checkpoints[0] = state.copy()
                 project.set_history_limit(doc.get("history_limit", 0))
             for i, cmd in enumerate(commands, 1):
+                if doc["schema_version"] < 5 and cmd["node"] in ("add_spheres", "operations"):
+                    raise ValueError("旧形式に球面または加工操作が含まれています。")
                 if doc["schema_version"] < 4 and cmd["node"] in ("add_cones", "cone_settings"):
                     raise ValueError("旧形式に円錐操作が含まれています。")
                 if doc["schema_version"] == 1 and cmd["node"] != "reference_triangle":
